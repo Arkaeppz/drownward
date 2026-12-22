@@ -1,4 +1,4 @@
-# DROWNWARD — Every lock you open floods the room 1 ft: 3 locks, keypad drowns at 2 ft, lantern dies in 240 seconds · 9 hotspots · 6 inventory items · 1 way out
+# DROWNWARD — Every lock you open floods the room 1 ft: 3 locks, keypad drowns at 2 ft, lantern dies in 240 seconds · 24 hotspots · 12 inventory items · 9 clues · 3 endings
 
 [![make.fun](https://make.fun/badge/best-escape-room-game-20261221-1600.svg)](https://make.fun/bounty/best-escape-room-game-20261221-1600)
 [![rank](https://make.fun/badge/best-escape-room-game-20261221-1600/Arkaeppz/drownward/rank.svg)](https://make.fun/bounty/best-escape-room-game-20261221-1600)
@@ -16,21 +16,30 @@ named on the dilemma card in every frame.
 
 ## Systems
 
-- One big painted room in a single frame: arched storm window, riveted
-  iron door with three chained padlocks (brass = key, iron = hinge plate,
-  silver = coin slot), keypad safe with a red 2-ft drown line, pump wheel
-  with pressure gauge, hanging lantern, desk, shelf, mirror, painting
+- One big 3D keeper's room in a single frame (Three.js, vendored): stone
+  walls, arched storm window with rain, riveted iron door with three big
+  chained padlocks (brass = key, iron = hinge plate, silver = coin slot),
+  keypad safe with a red 2-ft drown line, pump wheel with pressure gauge,
+  the keeper himself holding the flickering lantern, desk, bookshelf,
+  bottle rack, oilskin coat, stove, barrel, crate — every object named
 - The law applied literally: each lock opened raises the animated,
   reflective floodwater exactly 1 ft up the graduated foot-staff on the
   door jamb (0–4 FT, 2 FT marked red); the keypad refuses dead keys under
   water until you pump
-- 9 clickable hotspots: painting (sails read 4·1·7, coin behind the
-  frame), mirror (7-1-4 backwards — a trap; etched: silver takes a coin),
-  logbook/desk (keeper's note: the ninth bell; screwdriver in the
-  drawer), shelf (lamp oil + fresh wick), the three locks, keypad, pump
-- 6 inventory items, each spent on exactly one lock or the lantern:
-  brass key, screwdriver, lamp oil, fresh wick, silver coin (consumed),
-  keeper's note — shown in the HUD tray and a full inventory panel (I)
+- 24 clickable hotspots (raycast in the 3D room): painting (sails read
+  4·1·7, coin behind the frame), mirror (7-1-4 backwards — a trap), clock
+  stopped at 4:17, ship's bell, logbook, desk drawer, bottle rack, shelf,
+  bookshelf, oilskin coat, stove, barrel, crate, floor grate, tide gauge,
+  storm window, iron door, the three locks, keypad, pump, lantern, keeper
+- 12 inventory items: brass key, screwdriver, lamp oil, fresh wick,
+  silver coin (consumed), keeper's note, wax seal (waterproofs the keypad
+  at 2 ft), brass crank (pump costs 60s instead of 90s), flint striker
+  (relights a dead lantern once, +45s), tide chart, storm lens (reads the
+  mirror etching), rope coil (window escape at 2 ft or more)
+- 9 clues in the keeper's journal (J) with a checklist, plus feats
+  (dry code, pump first, wax sealed, lens reader, nine bells, no pump…)
+- 3 endings: out the door at dawn, out the storm window on the rope, or
+  the lantern dies and the water keeps the room
 - 4-digit keypad (4-1-7-9) with clickable keys and keyboard entry; wrong
   codes buzz, the mirror's reversed digits are the decoy
 - Pump dilemma priced both ways: −1 ft of water for −90 seconds of
@@ -62,4 +71,4 @@ Screenshots are staged renders of the game's own code
 (`?smoke=1`) proves the law end to end. Verification: `node --check` on
 game JS, main.ts run from outside the repo, cover gate at 768×480.
 
-MIT licensed. No external assets; canvas 2D only.
+MIT licensed. No external assets; Three.js vendored in game/vendor/.
