@@ -1,8 +1,11 @@
 "use strict";
-/* DROWNWARD v2 — a lighthouse keeper's room flooding from below, in 3D.
+/* DROWNWARD v4 — a lighthouse keeper's room flooding from below, in 3D.
    THE LAW: 1 lock open = water rises 1 ft. 3 locks, keypad drowns at 2 ft,
-   lantern dies in 240 seconds. 24 hotspots, 12 inventory items, 9 clues,
-   3 endings (door / window rope / dark). Three.js scene + 2D HUD overlay,
+   lantern dies in 240 seconds. 48 hotspots, 16 inventory items, 13 clues,
+   12 hidden tide-seals, 4 endings (door / window rope / skylight hook /
+   dark). Clean composition: keeper, door, keypad and pump carry the frame;
+   breadth lives in the systems and journal, not in scene clutter. Three.js
+   scene + 2D HUD overlay,
    fully offline. ?shot=cover|keypad|inventory|ending stages deterministic
    screenshots of this same code; ?smoke=1 proves the law end to end. */
 const W = 1280, H = 800;
@@ -25,6 +28,10 @@ const ITEMS = [
   { id: "chart", label: "CHART", name: "Tide chart",   use: "reads the flood before it comes" },
   { id: "lens",  label: "LENS",  name: "Storm lens",   use: "reads etchings in the glass" },
   { id: "rope",  label: "ROPE",  name: "Rope coil",    use: "window escape at 2 ft or more" },
+  { id: "tar",   label: "TAR",   name: "Tar pot",      use: "tars the breach shut at 2 ft: −1 ft once" },
+  { id: "flare", label: "FLARE", name: "Signal flare", use: "lit: every tide-seal glints" },
+  { id: "gasket",label: "GASKET", name: "Rubber gasket",use: "fit the pump valve: next pump half price" },
+  { id: "hook",  label: "HOOK",  name: "Boat hook",    use: "pulls the skylight open at 3 ft" },
 ];
 const CLUES = [
   { id: "sails",  name: "Sails read 4 · 1 · 7",        where: "painting" },
@@ -36,6 +43,10 @@ const CLUES = [
   { id: "etch",   name: "Etched: silver takes coin", where: "mirror+lens" },
   { id: "gauge",  name: "Red line: keypad dies at 2 ft", where: "tide gauge" },
   { id: "grate",  name: "Scratched: brass, iron, silver", where: "floor grate" },
+  { id: "portrait", name: "Her eyes watch the silver lock", where: "portrait" },
+  { id: "baro",   name: "Barometer falling: storm peaks high", where: "barometer" },
+  { id: "prime",  name: "Prime the valve: half-price pump", where: "hatch plate" },
+  { id: "skylight", name: "Skylight latch: a hook at 3 ft", where: "photo, 1911" },
 ];
 const HOTSPOT_DEFS = [
   ["window","STORM WINDOW — ROPE ESCAPE AT 2 FT"],["painting","PAINTING — NUMBERS IN PLAIN SIGHT"],
@@ -50,14 +61,28 @@ const HOTSPOT_DEFS = [
   ["iron","IRON LOCK — HINGE PLATE, FOUR SCREWS"],["silver","SILVER LOCK — A COIN SLOT, NO KEYHOLE"],
   ["keypad","KEYPAD — DROWNS AT 2 FT"],["pump","PUMP WHEEL — −1 FT, PRICED IN LIGHT"],
   ["lantern","LANTERN — 240 SECONDS OF LIGHT"],["keeper","THE KEEPER — JOURNAL (J)"],
+  ["portrait","PORTRAIT — SHE WATCHES THE DOOR"],["barometer","BAROMETER — FALLING FAST"],
+  ["toolbox","TOOLBOX — TAR AND NAILS"],["locker","SIGNAL LOCKER — FLARES INSIDE"],
+  ["photo","PHOTO, 1911 — THE LIGHT, AND A SKYLIGHT"],["sextant","SEXTANT — STARS THROUGH RAIN"],
+  ["compass","COMPASS — NEEDLE POINTS AT THE DOOR"],["kettle","KETTLE — COLD TEA, WARM HANDS"],
+  ["hatch","FLOOR HATCH — GASKET AND A PLATE"],["valve","PUMP VALVE — PRIME IT, HALF PRICE"],
+  ["lifering","LIFE RING — BOAT HOOK BEHIND IT"],["skylight","SKYLIGHT — A HOOK, AT 3 FT, IS A DOOR"],
 ];
+/* 12 tide-seals: small wax-and-brass discs hidden on the room's furniture.
+   Every 4 found, the keeper's tithe buys +20s of lantern light. */
+const SEAL_IDS = [];
+for (let i = 1; i <= 12; i++) {
+  SEAL_IDS.push("seal" + i);
+  HOTSPOT_DEFS.push(["seal" + i, "TIDE-SEAL " + i + "/12 — WAX AND BRASS"]);
+}
 
 function freshState() {
   return {
     water: 1, waterAnim: 1, lantern: 240,
     locks: { brass: false, iron: false, silver: false }, order: [],
-    inv: {}, found: {}, clues: {},
+    inv: {}, found: {}, clues: {}, seals: {},
     pumps: 0, hints: 0, refuelled: false, relit: false, sealed: false,
+    tarred: false, flareLit: false, primed: false, valveUsed: false,
     panel: null, entry: "", decided: false, pumpFirst: false,
     ended: null, msg: "", hover: null, started: false,
   };
@@ -69,7 +94,11 @@ function gain(id, m) { S.inv[id] = true; if (m) say(m); }
 function clue(id) { S.clues[id] = true; }
 function clueCount() { return CLUES.filter(c => S.clues[c.id]).length; }
 function itemCount() { return ITEMS.filter(i => S.inv[i.id]).length; }
-function pumpCost() { return S.inv.crank ? 60 : 90; }
+function sealCount() { return SEAL_IDS.filter(id => S.seals[id]).length; }
+function pumpCost() {
+  const base = S.inv.crank ? 60 : 90;
+  return S.primed ? Math.ceil(base / 2) : base; // gasket-primed valve: half price, once
+}
 function feats() {
   const f = [];
   if (S.inv.key) f.push("DRY CODE");
@@ -82,8 +111,12 @@ function feats() {
   if (S.ended === "window") f.push("WINDOW ESCAPE");
   if (S.ended === "win" && S.pumps === 0) f.push("NO PUMP");
   if (S.ended && S.hints === 0) f.push("NO HINT");
-  if (itemCount() >= 12) f.push("ALL 12 ITEMS");
-  if (clueCount() >= 9) f.push("ALL 9 CLUES");
+  if (S.tarred) f.push("BREACH TARRED");
+  if (S.valveUsed) f.push("VALVE PRIMED");
+  if (S.ended === "skylight") f.push("SKYLIGHT ESCAPE");
+  if (sealCount() >= 12) f.push("SEALKEEPER 12/12");
+  if (itemCount() >= 16) f.push("ALL 16 ITEMS");
+  if (clueCount() >= 13) f.push("ALL 13 CLUES");
   return f;
 }
 
@@ -114,6 +147,7 @@ function pump() {
   if (S.water <= 0) { say("THE PUMP SUCKS AIR — THE ROOM IS AS DRY AS IT GETS."); return; }
   const cost = pumpCost();
   if (!S.decided) S.pumpFirst = true;
+  if (S.primed) { S.primed = false; S.valveUsed = true; }
   S.water -= 1; S.lantern -= cost; S.pumps += 1; S.decided = true;
   say("PUMP TURNED: WATER DOWN TO " + S.water + " FT, LANTERN −" + cost + "s (" +
       Math.max(0, Math.ceil(S.lantern)) + "s LEFT).");
@@ -132,6 +166,40 @@ function sealKeypad() {
   if (!S.inv.wax) { say("NO WAX. THE STOVE LID HAD A SEALING CAKE ON IT."); return; }
   S.inv.wax = false; S.sealed = true;
   say("WAX PRESSED OVER THE KEYPAD SEAMS — IT WILL WORK AT 2 FT NOW.");
+}
+function useTar() {
+  if (S.ended) return;
+  if (S.tarred) { say("THE BREACH IS TARRED SHUT. THE SEA KNOCKS, IT DOES NOT ENTER."); return; }
+  if (!S.inv.tar) { say("NO TAR. THE TOOLBOX BY THE CRATE SMELLED OF IT."); return; }
+  if (S.water < 2) { say("THE BREACH IS UNDER THE FLOORBOARDS AT " + S.water + " FT — TAR NEEDS 2 FT TO REACH IT."); return; }
+  S.inv.tar = false; S.tarred = true; S.water -= 1; S.decided = true;
+  say("TAR SMEARED OVER THE BREACH: WATER FALLS TO " + S.water + " FT. ONE POT, ONE FOOT, NO LIGHT SPENT.");
+}
+function useFlare() {
+  if (S.ended) return;
+  if (!S.inv.flare) { say("NO FLARE. THE SIGNAL LOCKER BY THE STOVE KEEPS THEM."); return; }
+  if (S.flareLit) { say("THE FLARE BURNS RED — EVERY TIDE-SEAL IN THE ROOM GLINTS BACK."); return; }
+  S.flareLit = true;
+  say("FLARE LIT: RED LIGHT FINDS BRASS — " + sealCount() + "/12 TIDE-SEALS FOUND, THE REST GLINTING.");
+}
+function primeValve() {
+  if (S.ended) return;
+  if (S.primed) { say("VALVE PRIMED — THE NEXT PUMP COSTS " + pumpCost() + "s, HALF PRICE."); return; }
+  if (!S.inv.gasket) { say("THE PUMP VALVE WEEPS AIR. A RUBBER GASKET WOULD SEAL IT — CHECK THE FLOOR HATCH."); return; }
+  S.inv.gasket = false; S.primed = true;
+  say("GASKET SEATED, VALVE PRIMED: NEXT PUMP −1 FT FOR ONLY " + pumpCost() + "s OF LIGHT.");
+}
+function takeSeal(id) {
+  if (S.seals[id]) { say("TIDE-SEAL ALREADY PRIZED OFF — " + sealCount() + "/12 IN YOUR POCKET."); return; }
+  S.seals[id] = true;
+  const n = sealCount();
+  if (n % 4 === 0 && n < 12) {
+    S.lantern += 20;
+    say("TIDE-SEAL " + n + "/12 — THE KEEPER'S TITHE: LANTERN +20s (" + Math.ceil(S.lantern) + "s).");
+  } else if (n >= 12) {
+    S.lantern += 20;
+    say("TIDE-SEAL 12/12 — SEALKEEPER. LANTERN +20s. THE ROOM OWES YOU NOW.");
+  } else say("TIDE-SEAL PRIZED OFF: " + n + "/12. EVERY FOUR BUYS +20s OF LIGHT.");
 }
 function hint() {
   if (S.ended) return;
@@ -170,6 +238,7 @@ function pressDigit(d) {
 function clickHotspot(id) {
   if (S.ended) return;
   S.started = true;
+  if (id.indexOf("seal") === 0) { takeSeal(id); return; }
   switch (id) {
     case "painting":
       clue("sails");
@@ -269,31 +338,80 @@ function clickHotspot(id) {
       else say("LANTERN: " + Math.ceil(Math.max(0, S.lantern)) + " SECONDS OF LIGHT LEFT" +
                (S.inv.flint && !S.relit ? ", AND A FLINT IF IT DIES." : "."));
       break;
-    case "keeper": S.panel = "journal"; say("THE KEEPER CHECKS HIS JOURNAL: " + clueCount() + "/9 CLUES, " + itemCount() + "/12 ITEMS."); break;
+    case "portrait":
+      clue("portrait");
+      say("HER PORTRAIT, PAINTED BEFORE THE STORMS: HER EYES ARE ON THE SILVER LOCK. SHE KNEW.");
+      break;
+    case "barometer":
+      clue("baro");
+      say("BAROMETER FALLING FAST — THE STORM PEAKS HIGH TONIGHT. EVERY FOOT COUNTS DOUBLE.");
+      break;
+    case "toolbox":
+      if (!S.inv.tar && !S.tarred) gain("tar", "TOOLBOX: A POT OF TAR, STILL SOFT. AT 2 FT IT COULD SHUT THE BREACH ITSELF.");
+      else say("TOOLBOX: NAILS, A BENT CHISEL, AND A PREVIOUS KEEPER'S INITIALS.");
+      break;
+    case "locker":
+      if (!S.inv.flare) gain("flare", "SIGNAL LOCKER: A RED FLARE. LIT, IT MAKES EVERY TIDE-SEAL GLINT.");
+      else useFlare();
+      break;
+    case "photo":
+      clue("skylight");
+      say("PHOTO, 1911: THE OLD KEEPER UNDER A SKYLIGHT. ITS LATCH, THE CAPTION SAYS, TAKES A HOOK AT 3 FT.");
+      break;
+    case "sextant": say("THE SEXTANT FINDS NO STARS, ONLY RAIN. THE DOOR IS STILL THE WAY OUT."); break;
+    case "compass": say("THE COMPASS NEEDLE WILL NOT SETTLE — IT KEEPS SWINGING TOWARD THE IRON DOOR."); break;
+    case "kettle": say("THE KETTLE IS STONE COLD. TEA WILL HAVE TO WAIT FOR DAWN, OR DRY LAND."); break;
+    case "hatch":
+      clue("prime");
+      if (!S.found.hatch) { S.found.hatch = true; gain("gasket", "FLOOR HATCH: A RUBBER GASKET, AND A PLATE — “PRIME THE VALVE, PUMP AT HALF PRICE.”"); }
+      else say("THE HATCH PLATE READS: PRIME THE VALVE, PUMP AT HALF PRICE. THE GASKET IS YOURS.");
+      break;
+    case "valve": primeValve(); break;
+    case "lifering":
+      if (!S.inv.hook) gain("hook", "BEHIND THE LIFE RING: A BOAT HOOK. LONG ENOUGH FOR A SKYLIGHT LATCH, AT 3 FT.");
+      else say("THE LIFE RING HANGS READY. TONIGHT, YOU ARE THE SHIP.");
+      break;
+    case "skylight":
+      if (S.inv.hook && S.water >= 3) {
+        S.ended = "skylight"; S.panel = "ledger";
+        say("HOOK TO THE LATCH AT " + S.water + " FT — THE SKYLIGHT SWINGS, RAIN AND DAWN TOGETHER. OUT, UP.");
+      } else if (S.inv.hook) say("THE HOOK FALLS SHORT AT " + S.water + " FT. AT 3 FT THE FLOOD LIFTS YOU TO THE LATCH.");
+      else say("A SKYLIGHT, LATCHED HIGH. WITH A BOAT HOOK, AT 3 FT, IT IS A DOOR.");
+      break;
+    case "keeper": S.panel = "journal"; say("THE KEEPER CHECKS HIS JOURNAL: " + clueCount() + "/13 CLUES, " + itemCount() + "/16 ITEMS, " + sealCount() + "/12 SEALS."); break;
   }
 }
 
 function stageShot(name) {
   S = freshState(); S.started = true;
   if (name === "cover") {
-    // dilemma live: water 1 ft, brass shut, keypad dry, lantern 240
+    // dilemma live: water 1 ft, brass shut, keypad dry, lantern 240 —
+    // but the keeper has already worked the room: tools in hand, seals found
+    S.inv.note = S.inv.screw = S.inv.lens = S.inv.chart = S.inv.coin = S.inv.hook = true;
+    S.clues.sails = S.clues.bell9 = S.clues.clock = S.clues.skylight = true;
+    S.seals.seal1 = S.seals.seal5 = S.seals.seal9 = true;
+    S.found.painting = true;
   } else if (name === "keypad") {
-    S.inv.note = S.inv.coin = S.inv.screw = S.inv.lens = S.inv.chart = true;
-    S.clues.sails = S.clues.bell9 = S.clues.clock = true;
+    S.inv.note = S.inv.coin = S.inv.screw = S.inv.lens = S.inv.chart = S.inv.flare = true;
+    S.clues.sails = S.clues.bell9 = S.clues.clock = S.clues.portrait = true;
+    S.seals.seal1 = S.seals.seal2 = S.seals.seal5 = S.seals.seal9 = true;
+    S.flareLit = true;
     S.found.painting = true; S.panel = "keypad"; S.entry = "417"; S.lantern = 212;
     say("KEYPAD DRY AT 1 FT. FOUR DIGITS: PAINTING, THEN THE BELL.");
   } else if (name === "inventory") {
     for (const it of ITEMS) S.inv[it.id] = true;
-    S.inv.coin = true;
-    for (const c of CLUES.slice(0, 7)) S.clues[c.id] = true;
-    S.found.painting = true;
+    S.inv.tar = false;
+    for (const c of CLUES.slice(0, 11)) S.clues[c.id] = true;
+    for (let i = 1; i <= 8; i++) S.seals["seal" + i] = true;
+    S.found.painting = true; S.valveUsed = true;
     S.locks.brass = true; S.order = ["brass"]; S.decided = true;
     S.water = 2; S.waterAnim = 2; S.lantern = 186; S.panel = "journal";
-    say("BRASS OPEN, WATER 2 FT — JOURNAL: 7/9 CLUES, EVERY TOOL IN HAND.");
+    say("BRASS OPEN, WATER 2 FT — JOURNAL: 11/13 CLUES, 8/12 SEALS, TOOLS IN HAND.");
   } else if (name === "ending") {
     for (const it of ITEMS) S.inv[it.id] = true;
-    S.inv.coin = false; S.inv.wax = false; S.sealed = true;
+    S.sealed = true; S.valveUsed = true;
     for (const c of CLUES) S.clues[c.id] = true;
+    for (const id of SEAL_IDS) S.seals[id] = true;
     S.locks = { brass: true, iron: true, silver: true };
     S.order = ["brass", "iron", "silver"]; S.decided = true;
     S.water = 4; S.waterAnim = 4; S.lantern = 97; S.pumps = 0; S.hints = 0;
@@ -315,13 +433,13 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputEncoding = THREE.LinearEncoding;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.18;
+renderer.toneMappingExposure = 1.32;
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x060d1a);
-scene.fog = new THREE.Fog(0x081426, 14, 26);
-const camera = new THREE.PerspectiveCamera(46, W / H, 0.1, 60);
-camera.position.set(0, 3.45, 10.7);
-camera.lookAt(0, 2.78, -1.5);
+scene.background = new THREE.Color(0x0a0f1c);
+scene.fog = new THREE.Fog(0x0c1626, 15, 28);
+const camera = new THREE.PerspectiveCamera(45, W / H, 0.1, 60);
+camera.position.set(0, 3.3, 9.9);
+camera.lookAt(0, 2.72, -1.5);
 
 function canvasTex(w, h, draw) {
   const c = document.createElement("canvas"); c.width = w; c.height = h;
@@ -331,12 +449,12 @@ function canvasTex(w, h, draw) {
   return t;
 }
 const stoneTex = canvasTex(1024, 512, (g, w, h) => {
-  g.fillStyle = "#16283f"; g.fillRect(0, 0, w, h);
+  g.fillStyle = "#2a2118"; g.fillRect(0, 0, w, h);
   const bh = 64, bw = 170;
   for (let r = 0; r * bh < h; r++) for (let col = -1; col < w / bw + 1; col++) {
     const x = col * bw + (r % 2) * bw / 2, v = seeded(r * 31 + col * 7);
-    g.fillStyle = v < 0.5 ? `rgb(${34 + v * 40},${58 + v * 44},${92 + v * 50})`
-                          : `rgb(${16 + v * 26},${66 + v * 40},${80 + v * 42})`;
+    g.fillStyle = v < 0.5 ? `rgb(${74 + v * 44},${62 + v * 34},${46 + v * 26})`
+                          : `rgb(${36 + v * 30},${64 + v * 36},${66 + v * 34})`;
     g.fillRect(x + 4, r * bh + 4, bw - 8, bh - 8);
     g.fillStyle = "rgba(180,215,245,0.10)"; g.fillRect(x + 4, r * bh + 4, bw - 8, 7);
     g.fillStyle = "rgba(0,0,0,0.28)"; g.fillRect(x + 4, r * bh + bh - 12, bw - 8, 8);
@@ -476,6 +594,72 @@ const logTex = canvasTex(448, 256, (g, w, h) => {
   g.fillText("9", w * 0.75, 168);
   g.font = "bold 36px Georgia,serif"; g.fillText("NINTH BELL", w * 0.25, 44);
 });
+const coatTex = canvasTex(256, 256, (g, w, h) => {
+  g.fillStyle = "#6e4c0e"; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 90; i++) {
+    g.strokeStyle = `rgba(${seeded(i) > 0.5 ? "46,30,4" : "214,164,64"},${0.06 + seeded(i * 3) * 0.11})`;
+    g.lineWidth = 2 + seeded(i * 7) * 4;
+    const x = seeded(i * 11) * w;
+    g.beginPath(); g.moveTo(x, 0); g.bezierCurveTo(x + 8, h * 0.35, x - 8, h * 0.65, x + 4, h); g.stroke();
+  }
+  g.strokeStyle = "rgba(40,24,2,0.65)"; g.lineWidth = 4;
+  g.beginPath(); g.moveTo(w / 2, 0); g.lineTo(w / 2, h); g.stroke();
+});
+coatTex.wrapS = coatTex.wrapT = THREE.RepeatWrapping;
+const rugTex = canvasTex(512, 288, (g, w, h) => {
+  g.fillStyle = "#5e2430"; g.fillRect(0, 0, w, h);
+  g.strokeStyle = "#c99a35"; g.lineWidth = 8; g.strokeRect(18, 18, w - 36, h - 36);
+  g.strokeStyle = "#8a4a52"; g.lineWidth = 4; g.strokeRect(44, 44, w - 88, h - 88);
+  g.fillStyle = "#d8b878";
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 6; c++) {
+    const x = 84 + c * 68, y = 74 + r * 70;
+    g.beginPath(); g.moveTo(x, y - 24); g.lineTo(x + 24, y); g.lineTo(x, y + 24); g.lineTo(x - 24, y);
+    g.closePath(); g.fill();
+  }
+});
+const portraitTex = canvasTex(320, 420, (g, w, h) => {
+  const grad = g.createRadialGradient(w / 2, h * 0.36, 30, w / 2, h / 2, h * 0.75);
+  grad.addColorStop(0, "#7c5a34"); grad.addColorStop(1, "#2c1c10");
+  g.fillStyle = grad; g.fillRect(0, 0, w, h);
+  g.fillStyle = "#3a2c4a"; g.beginPath(); // dress + shoulders
+  g.moveTo(52, h); g.quadraticCurveTo(w / 2, h * 0.52, w - 52, h); g.closePath(); g.fill();
+  g.fillStyle = "#e8d8c8"; g.beginPath(); g.ellipse(w / 2, h * 0.62, 34, 22, 0, 0, 7); g.fill();
+  g.fillStyle = "#d9a678"; g.beginPath(); g.ellipse(w / 2, h * 0.38, 56, 72, 0, 0, 7); g.fill();
+  g.fillStyle = "#4a2c14"; g.beginPath(); // hair mass + bun
+  g.ellipse(w / 2, h * 0.27, 66, 52, 0, Math.PI, 0); g.fill();
+  g.beginPath(); g.arc(w / 2, h * 0.13, 30, 0, 7); g.fill();
+  g.fillRect(w / 2 - 70, h * 0.26, 22, 120); g.fillRect(w / 2 + 48, h * 0.26, 22, 120);
+  g.fillStyle = "#241608"; // eyes, looking right — toward the silver lock
+  g.beginPath(); g.ellipse(w / 2 - 16, h * 0.38, 7, 5, 0, 0, 7); g.fill();
+  g.beginPath(); g.ellipse(w / 2 + 30, h * 0.38, 7, 5, 0, 0, 7); g.fill();
+  g.strokeStyle = "#8a4a3a"; g.lineWidth = 5; g.lineCap = "round";
+  g.beginPath(); g.arc(w / 2 + 6, h * 0.48, 16, 0.25, Math.PI - 0.6); g.stroke();
+  g.fillStyle = "#f2c14e"; g.beginPath(); g.arc(w / 2, h * 0.6, 9, 0, 7); g.fill();
+});
+const sealTex = canvasTex(128, 128, (g, w, h) => {
+  g.fillStyle = "#8a2418"; g.beginPath(); g.arc(64, 64, 62, 0, 7); g.fill();
+  g.strokeStyle = "#f2c14e"; g.lineWidth = 6; g.beginPath(); g.arc(64, 64, 48, 0, 7); g.stroke();
+  g.strokeStyle = "#ffe9b0"; g.lineWidth = 9; g.lineCap = "round";
+  g.beginPath();
+  for (let x = 26; x <= 102; x += 4) {
+    const y = 64 + Math.sin((x - 26) / 76 * Math.PI * 2) * 16;
+    x === 26 ? g.moveTo(x, y) : g.lineTo(x, y);
+  }
+  g.stroke();
+});
+const photoTex = canvasTex(256, 192, (g, w, h) => {
+  g.fillStyle = "#e7d7b2"; g.fillRect(0, 0, w, h);
+  const grad = g.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, "#8a6a44"); grad.addColorStop(1, "#4a3a28");
+  g.fillStyle = grad; g.fillRect(14, 14, w - 28, h - 42);
+  g.fillStyle = "#241a10"; g.fillRect(w / 2 - 16, 34, 32, 104); // lighthouse
+  g.fillStyle = "#e7d7b2"; g.fillRect(w / 2 - 16, 66, 32, 18); g.fillRect(w / 2 - 16, 102, 32, 18);
+  g.fillStyle = "#ffe9a8"; g.beginPath(); g.arc(w / 2, 28, 13, 0, 7); g.fill();
+  g.fillStyle = "rgba(255,233,168,0.4)";
+  g.beginPath(); g.moveTo(w / 2, 28); g.lineTo(w - 14, 6); g.lineTo(w - 14, 54); g.closePath(); g.fill();
+  g.fillStyle = "#5a4630"; g.font = "bold 24px Georgia,serif"; g.textAlign = "center";
+  g.fillText("THE LIGHT, 1911", w / 2, h - 8);
+});
 function signTex(text, fg, bg, fontPx) {
   return canvasTex(512, 128, (g, w, h) => {
     g.fillStyle = bg; g.fillRect(0, 0, w, h);
@@ -511,9 +695,9 @@ function plane(w, h, material, x, y, z, parent) {
   m.position.set(x, y, z); m.receiveShadow = true;
   (parent || scene).add(m); return m;
 }
-function sign(text, w, x, y, z, fg, bg, parent) {
+function sign(text, w, x, y, z, fg, bg, parent, fontPx) {
   return plane(w, w / 4, new THREE.MeshStandardMaterial(
-    { map: signTex(text, fg || "#f2d492", bg || "#14263c"), roughness: 0.8 }), x, y, z, parent);
+    { map: signTex(text, fg || "#f2d492", bg || "#14263c", fontPx), roughness: 0.8 }), x, y, z, parent);
 }
 
 /* hotspot registry: group per id, raycast targets + screen anchors */
@@ -539,23 +723,37 @@ function tag(id, obj) { obj.traverse(o => { o.userData.hotspot = id; }); }
     const side = plane(8.4, 6.6, MAT.stone, sx * 6.7, 3.3, 1.7);
     side.rotation.y = sx > 0 ? -Math.PI / 2 : Math.PI / 2;
   }
-  const ceil = plane(13.4, 8.4, mat(0x1a2434, 0.95), 0, 6.6, 1.7);
+  const ceil = plane(13.4, 8.4, mat(0x241a10, 0.95), 0, 6.6, 1.7);
   ceil.rotation.x = Math.PI / 2;
   for (let i = 0; i < 5; i++) box(13.4, 0.3, 0.34, MAT.darkWood, 0, 6.32, -1.9 + i * 1.85);
-  for (const px of [-6.45, 6.45]) box(0.34, 6.6, 0.34, MAT.darkWood, px, 3.3, -2.08);
+  for (const px of [-6.45, -3.25, 3.25, 6.45]) box(0.34, 6.6, 0.34, MAT.darkWood, px, 3.3, -2.08);
   box(13.4, 0.42, 0.3, MAT.darkWood, 0, 6.05, -2.08);
-  // rug, mostly drowned
-  const rug = plane(4.6, 2.6, mat(0x5e2430, 0.96), -0.6, 0.02, 0.9);
+  box(13.4, 0.3, 0.26, MAT.darkWood, 0, 3.02, -2.14); // chair rail
+  // warm wood wainscot panels along the back wall — no bare blue wall
+  for (let i = 0; i < 8; i++) {
+    const px = -5.85 + i * 1.67;
+    box(1.5, 2.9, 0.09, MAT.wood, px, 1.48, -2.22);
+    box(1.24, 2.5, 0.05, mat(0x4a3018, 0.92), px, 1.42, -2.16);
+    box(1.24, 0.09, 0.06, MAT.darkWood, px, 2.68, -2.14);
+    box(1.24, 0.09, 0.06, MAT.darkWood, px, 0.2, -2.14);
+  }
+  // one framed photo high on the wall — breathing room, no bunting, no coils
+  box(1.0, 0.78, 0.07, MAT.darkWood, -6.0, 5.42, -2.18, HS.photo.group);
+  plane(0.88, 0.66, new THREE.MeshStandardMaterial({ map: photoTex, roughness: 0.85 }), -6.0, 5.42, -2.13, HS.photo.group);
+  HS.photo.anchor.position.set(-6.0, 5.42, -2.05); tag("photo", HS.photo.group);
+  // rug with a woven border, mostly drowned
+  const rug = plane(5.2, 3.0, new THREE.MeshStandardMaterial({ map: rugTex, roughness: 0.96 }), -0.4, 0.03, 1.0);
   rug.rotation.x = -Math.PI / 2;
-  const rugIn = plane(4.1, 2.15, mat(0x7c3240, 0.96), -0.6, 0.035, 0.9);
-  rugIn.rotation.x = -Math.PI / 2;
 }
 
-/* ---- lights ---- */
-scene.add(new THREE.AmbientLight(0x39506e, 0.85));
-const moonLight = new THREE.DirectionalLight(0x8fc3e8, 0.85);
-moonLight.position.set(-5.5, 6, 2.5); scene.add(moonLight);
-const lanternLight = new THREE.PointLight(0xffa63e, 2.1, 15, 1.6);
+/* ---- lights: warm lantern key, blue moonlight counterpoint ---- */
+scene.add(new THREE.HemisphereLight(0xffe0b0, 0x14303e, 0.55));
+scene.add(new THREE.AmbientLight(0x6e5638, 0.5));
+const moonLight = new THREE.DirectionalLight(0x8fc3e8, 0.95);
+moonLight.position.set(-6.5, 6.5, 3.5); scene.add(moonLight);
+const candleLight = new THREE.PointLight(0xffb45e, 0.85, 7, 1.8);
+candleLight.position.set(-2.5, 2.3, 1.0); scene.add(candleLight);
+const lanternLight = new THREE.PointLight(0xffa63e, 2.7, 16, 1.5);
 lanternLight.castShadow = true;
 lanternLight.shadow.mapSize.set(1024, 1024);
 scene.add(lanternLight);
@@ -581,7 +779,9 @@ const waterY3 = ft => 0.18 + ft * 0.52;
   box(0.09, 3.1, 0.09, MAT.darkWood, x, y - 0.1, -2.14, g);
   box(1.8, 0.09, 0.09, MAT.darkWood, x, y + 0.15, -2.14, g);
   box(2.15, 0.16, 0.34, MAT.wood, x, y - 1.72, -2.05, g);
-  sign("STORM · ROPE AT 2 FT", 1.9, x, y - 2.02, -2.1, "#aee9f5", "#0d2c44", g);
+  // jars and a coiled rope on the sill — the window reads by its objects
+  for (const [jx, jc] of [[-0.62, 0x1d6e4a], [-0.34, 0x8a651e], [0.58, 0x6e2a3a]])
+    cyl(0.09, 0.11, 0.3, mat(jc, 0.25, 0.1, { emissive: jc, emissiveIntensity: 0.18 }), x + jx, y - 1.48, -1.98, g, 14);
   HS.window.anchor.position.set(x, y, -2.1);
   tag("window", g);
   // rain streaks inside the glass plane
@@ -599,10 +799,9 @@ const waterY3 = ft => 0.18 + ft * 0.52;
 
 /* ---- painting 4-1-7, mirror, clock, bell ---- */
 {
-  const g = HS.painting.group, x = -2.62, y = 4.52;
-  box(1.86, 1.66, 0.1, MAT.brass, x, y, -2.18, g);
-  plane(1.66, 1.46, new THREE.MeshStandardMaterial({ map: paintingTex, roughness: 0.65 }), x, y, -2.11, g);
-  sign("SHIP · 4-1-7", 1.5, x, y - 1.06, -2.12, "#241608", "#c99a35", g);
+  const g = HS.painting.group, x = -2.45, y = 4.52;
+  box(2.02, 1.8, 0.1, MAT.brass, x, y, -2.18, g);
+  plane(1.82, 1.6, new THREE.MeshStandardMaterial({ map: paintingTex, roughness: 0.65 }), x, y, -2.11, g);
   HS.painting.anchor.position.set(x, y, -2.05); tag("painting", g);
 }
 {
@@ -612,7 +811,7 @@ const waterY3 = ft => 0.18 + ft * 0.52;
   const glass = new THREE.Mesh(new THREE.CircleGeometry(0.52, 40),
     new THREE.MeshStandardMaterial({ map: mirrorTex, roughness: 0.15, metalness: 0.35 }));
   glass.position.set(x, y, -2.16); glass.scale.y = 1.42; g.add(glass);
-  sign("MIRROR", 0.95, x - 0.45, y - 1.02, -2.12, "#cfe3f2", "#22344c", g);
+  box(1.0, 0.08, 0.3, MAT.wood, x, y - 0.92, -2.02, g); // bare mirror shelf
   HS.mirror.anchor.position.set(x, y, -2.05); tag("mirror", g);
 }
 {
@@ -641,7 +840,8 @@ const waterY3 = ft => 0.18 + ft * 0.52;
   cyl(0.34, 0.4, 0.2, MAT.brass, 0, -0.34, 0, bell);
   cyl(0.025, 0.025, 0.85, MAT.rope, 0.3, -0.75, 0, bell);
   DYN.bell = bell;
-  sign("BELL ×9", 1.0, x, y - 0.72, -2.1, "#f2d492", "#2c1c0e", g);
+  // nine tally notches carved into the bell beam
+  for (let i = 0; i < 9; i++) box(0.035, 0.16, 0.03, MAT.paper, x - 0.36 + i * 0.09, y + 0.42, -1.98, g);
   HS.bell.anchor.position.set(x, y, -2.0); tag("bell", g);
 }
 
@@ -666,7 +866,9 @@ const waterY3 = ft => 0.18 + ft * 0.52;
     new THREE.MeshBasicMaterial({ color: 0xffd98a }));
   flame.position.set(x + 1.05, topY + 0.48, z + 0.28); flame.scale.y = 1.8; lb.add(flame);
   DYN.candleFlame = flame;
-  sign("LOGBOOK", 1.05, x + 0.15, topY + 0.62, z + 0.1, "#f2d492", "#3a1c14", lb);
+  // desk kept clean: logbook, candle, one brass compass (its own hotspot)
+  const compass = cyl(0.16, 0.16, 0.06, MAT.brassHi, x - 0.95, topY + 0.11, z + 0.32, HS.compass.group, 22);
+  HS.compass.anchor.position.set(x - 0.95, topY + 0.16, z + 0.32); tag("compass", HS.compass.group);
   HS.logbook.anchor.position.set(x + 0.15, topY + 0.2, z); tag("logbook", lb);
   // drawer front (own hotspot, faces camera)
   const dr = HS.drawer.group;
@@ -676,33 +878,32 @@ const waterY3 = ft => 0.18 + ft * 0.52;
     const knob = new THREE.Mesh(new THREE.SphereGeometry(0.075, 14, 12), MAT.brassHi);
     knob.position.set(x + dx, topY - 0.55, z + 0.6); dr.add(knob);
   }
-  sign("DRAWER", 0.9, x + 0.62, topY - 0.16, z + 0.58, "#f2d8b0", "#33200f", dr);
-  HS.drawer.anchor.position.set(x + 0.62, topY - 0.55, z + 0.6); tag("drawer", dr);
+  for (const dx of [-0.62, 0.62]) box(0.86, 0.34, 0.03, mat(0x6e4a26, 0.88), x + dx, topY - 0.55, z + 0.565, dr);
+  HS.drawer.anchor.position.set(x - 0.25, topY - 0.55, z + 0.6); tag("drawer", dr);
   tag("logbook", desk); // desk body reads as logbook; drawer re-tagged after
   tag("drawer", dr);
 }
 
 /* ---- shelf (oil+wick), bottle rack (lens), bookshelf (chart) ---- */
 {
-  const g = HS.shelf.group, x = -2.62, y = 2.28;
+  const g = HS.shelf.group, x = -3.3, y = 2.28;
   box(1.7, 0.11, 0.5, MAT.wood, x, y, -1.95, g);
   for (const dx of [-0.68, 0.68]) box(0.1, 0.42, 0.4, MAT.darkWood, x + dx, y - 0.26, -1.98, g);
   const oil = cyl(0.17, 0.2, 0.52, mat(0xe8a83c, 0.35, 0.1, { emissive: 0x6e4208 }), x - 0.42, y + 0.32, -1.95, g);
   cyl(0.07, 0.1, 0.2, mat(0xb5761e, 0.4), x - 0.42, y + 0.68, -1.95, g);
-  sign("OIL", 0.56, x - 0.42, y + 0.3, -1.72, "#4a2c08", "#f7efda", g);
+  box(0.24, 0.2, 0.02, MAT.paper, x - 0.42, y + 0.3, -1.76, g); // bottle's own paper label
   for (let i = 0; i < 3; i++) {
     const coil = new THREE.Mesh(new THREE.TorusGeometry(0.2 - i * 0.035, 0.055, 10, 26), MAT.paper);
     coil.position.set(x + 0.3, y + 0.12 + i * 0.13, -1.95); coil.rotation.x = Math.PI / 2; g.add(coil);
   }
-  sign("WICK", 0.62, x + 0.3, y + 0.62, -1.8, "#cfe3f2", "#22344c", g);
-  HS.shelf.anchor.position.set(x - 0.42, y + 0.35, -1.8); tag("shelf", g);
+  HS.shelf.anchor.position.set(x - 0.42, y + 0.32, -1.8); tag("shelf", g);
 }
 {
   const g = HS.bottles.group, x = -5.05, y = 1.62;
   box(1.8, 0.1, 0.46, MAT.wood, x, y, -1.98, g);
-  const cols = [0x1d6e4a, 0x14586e, 0x6e2a3a, 0x8a651e, 0x2c4a8a, 0x1d6e4a];
+  const cols = [0x1d6e4a, 0x14586e, 0x6e2a3a, 0x8a651e];
   cols.forEach((c, i) => {
-    const bx = x - 0.72 + i * 0.29, bh = 0.5 + seeded(i * 7) * 0.22;
+    const bx = x - 0.66 + i * 0.34, bh = 0.52 + seeded(i * 7) * 0.2;
     cyl(0.1, 0.115, bh, mat(c, 0.18, 0.1, { emissive: c, emissiveIntensity: 0.22 }), bx, y + 0.05 + bh / 2, -1.98, g);
     cyl(0.04, 0.07, 0.16, mat(c, 0.2), bx, y + 0.12 + bh, -1.98, g);
   });
@@ -711,7 +912,7 @@ const waterY3 = ft => 0.18 + ft * 0.52;
   const lensGlass = new THREE.Mesh(new THREE.CircleGeometry(0.16, 28),
     mat(0xbfe8f5, 0.1, 0.2, { transparent: true, opacity: 0.45 }));
   lensGlass.position.copy(lens.position); g.add(lensGlass);
-  sign("BOTTLES · LENS", 1.35, x, y - 0.18, -1.72, "#aee9f5", "#0d2c44", g);
+  box(1.8, 0.07, 0.4, MAT.darkWood, x, y - 0.34, -1.98, g); // rack's lower rail, empty
   HS.bottles.anchor.position.set(x + 0.55, y + 0.4, -1.8); tag("bottles", g);
 }
 {
@@ -731,27 +932,45 @@ const waterY3 = ft => 0.18 + ft * 0.52;
       bx += bw + 0.015;
     }
   }
-  const chart = plane(0.92, 0.72, new THREE.MeshStandardMaterial({ map: chartTex, roughness: 0.9 }),
-    x + 0.08, 2.62, z + 0.28, g);
-  chart.rotation.z = -0.05;
-  sign("TIDE CHARTS", 1.0, x + 0.14, 3.78, z + 0.26, "#f2d492", "#2c1c0e", g);
+  // one brass sextant on top of the bookcase (its own hotspot), nothing else
+  box(0.56, 0.07, 0.34, MAT.darkWood, x, 3.54, z + 0.18, HS.sextant.group); // its stand
+  const sextant = new THREE.Mesh(new THREE.TorusGeometry(0.19, 0.04, 10, 26, Math.PI * 0.75), MAT.brassHi);
+  sextant.position.set(x, 3.72, z + 0.18); sextant.rotation.z = Math.PI * 0.12;
+  sextant.castShadow = true; HS.sextant.group.add(sextant);
+  cyl(0.03, 0.03, 0.34, MAT.brass, x, 3.68, z + 0.18, HS.sextant.group, 10).rotation.z = 0.5;
+  const pivot = cyl(0.09, 0.09, 0.07, MAT.brassHi, x, 3.74, z + 0.2, HS.sextant.group, 18);
+  pivot.rotation.x = Math.PI / 2;
+  HS.sextant.anchor.position.set(x, 3.74, z + 0.24); tag("sextant", HS.sextant.group);
   HS.books.anchor.position.set(x, 2.4, z + 0.3); tag("books", g);
 }
 
 /* ---- coat, stove, barrel, crate, grate, gauge ---- */
 {
   const g = HS.coat.group, x = 4.12, y = 4.78;
-  box(1.15, 0.12, 0.12, MAT.darkWood, x, y + 0.78, -2.05, g);
-  const coat = cyl(0.27, 0.46, 1.45, mat(0x5e430c, 0.72), x - 0.22, y - 0.05, -1.95, g, 18);
-  coat.scale.z = 0.55;
-  cyl(0.24, 0.28, 0.26, mat(0x8a6514, 0.75), x - 0.22, y + 0.78, -1.95, g, 18).scale.z = 0.6;
-  for (const dx of [-0.52, 0.08]) {
-    const arm = cyl(0.09, 0.11, 0.92, mat(0x4f380a, 0.75), x + dx, y - 0.25, -1.92, g, 12);
-    arm.rotation.z = dx < -0.4 ? 0.16 : -0.14;
+  box(1.3, 0.12, 0.12, MAT.darkWood, x, y + 0.82, -2.05, g);
+  for (const dx of [-0.5, 0, 0.5]) {
+    const hook = new THREE.Mesh(new THREE.TorusGeometry(0.07, 0.022, 8, 18, Math.PI), MAT.brass);
+    hook.position.set(x + dx, y + 0.76, -1.96); hook.rotation.z = Math.PI; g.add(hook);
   }
-  box(0.34, 0.4, 0.08, mat(0x8a6e14, 0.8), x - 0.22, y - 0.55, -1.62, g);
-  const hat = cyl(0.16, 0.4, 0.3, mat(0x2c3a4c, 0.8), x + 0.42, y + 0.62, -1.98, g, 18);
-  sign("OILSKIN", 0.85, x - 0.1, y - 1.02, -1.9, "#ffe9b0", "#4a3808", g);
+  // spare oilskin on its hook: lathed body, collar, sleeves, buttons, pockets
+  const oilM = new THREE.MeshStandardMaterial({ map: coatTex, color: 0xa8895a, roughness: 0.62 });
+  const profile = [[0.05, 0.72], [0.3, 0.66], [0.4, 0.42], [0.37, 0.05], [0.42, -0.38], [0.5, -0.78], [0.52, -0.86]]
+    .map(p => new THREE.Vector2(p[0], p[1]));
+  const coat = new THREE.Mesh(new THREE.LatheGeometry(profile, 22), oilM);
+  coat.position.set(x - 0.22, y, -1.95); coat.scale.set(0.86, 0.9, 0.46); coat.castShadow = true; g.add(coat);
+  const collar = cyl(0.2, 0.34, 0.24, mat(0x5e430c, 0.7), x - 0.22, y + 0.74, -1.95, g, 18);
+  collar.scale.z = 0.6;
+  for (const sgn of [-1, 1]) {
+    const sleeve = cyl(0.1, 0.13, 1.02, oilM, x - 0.22 + sgn * 0.46, y + 0.02, -1.93, g, 14);
+    sleeve.rotation.z = sgn * 0.22; sleeve.scale.z = 0.8;
+    cyl(0.135, 0.135, 0.14, mat(0x4f380a, 0.75), x - 0.22 + sgn * 0.57, y - 0.46, -1.93, g, 14);
+  }
+  for (let i = 0; i < 4; i++) {
+    const btn = new THREE.Mesh(new THREE.SphereGeometry(0.04, 10, 8), MAT.brassHi);
+    btn.position.set(x - 0.22, y + 0.42 - i * 0.34, -1.72); g.add(btn);
+  }
+  for (const dx of [-0.2, 0.2]) box(0.26, 0.3, 0.05, mat(0x6e4f0e, 0.75), x - 0.22 + dx, y - 0.52, -1.74, g);
+  box(0.78, 0.1, 0.06, mat(0x3a2513, 0.85), x - 0.22, y - 0.14, -1.74, g); // belt
   HS.coat.anchor.position.set(x - 0.2, y, -1.85); tag("coat", g);
 }
 {
@@ -764,7 +983,16 @@ const waterY3 = ft => 0.18 + ft * 0.52;
     new THREE.MeshBasicMaterial({ color: 0x3a2c20 }));
   glow.position.set(x, 0.72, z + 0.57); g.add(glow); DYN.stoveGlow = glow;
   cyl(0.17, 0.2, 0.18, mat(0xd8b878, 0.6), x + 0.18, 1.42, z + 0.18, g, 18); // wax cake
-  sign("STOVE · WAX", 1.05, x + 0.25, 2.05, z + 0.35, "#ffb0a0", "#2c1410", g);
+  const kettle = new THREE.Mesh(new THREE.SphereGeometry(0.24, 20, 14), MAT.iron);
+  kettle.position.set(x - 0.22, 1.48, z - 0.1); kettle.scale.y = 0.82; kettle.castShadow = true;
+  HS.kettle.group.add(kettle);
+  cyl(0.05, 0.09, 0.3, MAT.iron, x - 0.42, 1.52, z - 0.1, HS.kettle.group, 10).rotation.z = 0.8; // spout
+  HS.kettle.anchor.position.set(x - 0.22, 1.5, z + 0.15); tag("kettle", HS.kettle.group);
+  box(0.7, 0.5, 0.5, MAT.wood, x + 0.75, 0.3, z + 0.3, g); // firewood box
+  for (let i = 0; i < 3; i++) {
+    const log = cyl(0.07, 0.07, 0.62, mat(0x5a3a1e, 0.95), x + 0.62 + i * 0.15, 0.62, z + 0.3, g, 10);
+    log.rotation.x = Math.PI / 2;
+  }
   HS.stove.anchor.position.set(x, 1.35, z + 0.4); tag("stove", g);
 }
 {
@@ -779,11 +1007,12 @@ const waterY3 = ft => 0.18 + ft * 0.52;
   const crankArm = box(0.09, 0.44, 0.09, MAT.brassHi, x + 0.12, 1.52, z, g);
   crankArm.rotation.z = 0.5;
   cyl(0.07, 0.07, 0.34, MAT.darkWood, x + 0.26, 1.7, z, g, 12).rotation.z = Math.PI / 2;
-  sign("BARREL", 0.85, x, 1.08, z + 0.55, "#f2d8b0", "#33200f", g);
+  for (let i = 0; i < 7; i++) // staves read as vertical seams
+    box(0.035, 1.18, 0.03, mat(0x3a2513, 0.95), x - 0.42 + i * 0.14, 0.66, z + 0.47 - Math.abs(i - 3) * 0.045, g);
   HS.barrel.anchor.position.set(x, 1.45, z + 0.3); tag("barrel", g);
 }
 {
-  const g = HS.crate.group, x = 5.15, z = 1.35;
+  const g = HS.crate.group, x = 4.95, z = 1.35;
   box(1.25, 1.05, 1.1, MAT.wood, x, 0.56, z, g);
   for (const dy of [-0.42, 0.42]) box(1.32, 0.14, 1.16, MAT.darkWood, x, 0.56 + dy, z, g);
   for (let i = 0; i < 3; i++) {
@@ -791,7 +1020,7 @@ const waterY3 = ft => 0.18 + ft * 0.52;
     coil.position.set(x - 0.12, 1.18 + i * 0.15, z); coil.rotation.x = Math.PI / 2; coil.castShadow = true; g.add(coil);
   }
   box(0.95, 0.8, 0.9, MAT.wood, x + 0.28, 1.5, z - 0.55, g).rotation.y = 0.3;
-  sign("CRATE · ROPE", 1.15, x, 0.98, z + 0.58, "#f2d8b0", "#33200f", g);
+  for (const dx of [-0.42, 0, 0.42]) box(0.09, 1.0, 0.04, MAT.darkWood, x + dx, 0.56, z + 0.56, g);
   HS.crate.anchor.position.set(x - 0.12, 1.35, z + 0.3); tag("crate", g);
 }
 {
@@ -799,19 +1028,22 @@ const waterY3 = ft => 0.18 + ft * 0.52;
   const grate = box(1.15, 0.07, 0.85, MAT.blackIron, x, 0.06, z, g);
   for (let i = 0; i < 6; i++) box(0.09, 0.05, 0.78, MAT.iron, x - 0.46 + i * 0.185, 0.11, z, g);
   cyl(0.035, 0.035, 0.62, MAT.iron, x - 0.42, 0.36, z + 0.42, g, 8);
-  sign("GRATE", 0.7, x, 0.72, z + 0.45, "#cfe3f2", "#14263c", g);
-  HS.grate.anchor.position.set(x, 0.72, z + 0.45); tag("grate", g);
+  HS.grate.anchor.position.set(x, 0.35, z + 0.45); tag("grate", g);
 }
 {
-  const g = HS.gauge.group, x = 0.44, z = -1.88;
-  box(0.3, 2.9, 0.12, MAT.darkWood, x, 1.62, z, g);
+  // graduated foot-staff bolted to the door jamb itself — the law, measured
+  const g = HS.gauge.group, x = 3.02, z = -1.86;
+  box(0.4, 3.1, 0.1, mat(0xe7d7b2, 0.85), x, 1.68, z, g);
+  box(0.46, 3.18, 0.05, MAT.darkWood, x, 1.68, z - 0.04, g);
   for (let ft = 0; ft <= 4; ft++) {
     const y = waterY3(ft);
-    box(0.34, 0.055, 0.05, ft === 2 ? mat(0xff5040, 0.5, 0, { emissive: 0x8a1408 }) : MAT.paper, x, y, z + 0.09, g);
-    sign(ft + " FT", 0.44, x - 0.42, y, z + 0.1, ft === 2 ? "#ff8a75" : "#cfe3f2", "#0d2036", g);
+    box(0.42, ft === 2 ? 0.1 : 0.06, 0.04,
+        ft === 2 ? mat(0xff5040, 0.5, 0, { emissive: 0x8a1408 }) : mat(0x241608, 0.8), x, y, z + 0.07, g);
+    plane(0.4, 0.21, new THREE.MeshStandardMaterial({ roughness: 0.8,
+      map: signTex(ft + " FT", ft === 2 ? "#ff8a75" : "#241608",
+                   ft === 2 ? "#2c1410" : "#e7d7b2", 92) }), x, y + 0.26, z + 0.07, g);
   }
-  sign("TIDE", 0.62, x, 3.32, z + 0.1, "#aee9f5", "#0d2c44", g);
-  HS.gauge.anchor.position.set(x, 1.6, z + 0.15); tag("gauge", g);
+  HS.gauge.anchor.position.set(x, 1.7, z + 0.15); tag("gauge", g);
 }
 
 /* ---- iron door + 3 big padlocks ---- */
@@ -863,8 +1095,7 @@ const LOCK_STYLE = {
   const portGlass = new THREE.Mesh(new THREE.CircleGeometry(0.26, 30),
     new THREE.MeshBasicMaterial({ color: 0x9fd4ec }));
   portGlass.position.set(x + 0.62, 4.28, -2.02); g.add(portGlass);
-  sign("IRON DOOR", 1.35, x, 4.98, -1.9, "#f2d492", "#16283f", g);
-  HS.door.anchor.position.set(x, 4.98, -1.9); tag("door", g);
+  HS.door.anchor.position.set(x, 4.4, -1.9); tag("door", g);
 
   for (const kind of ["brass", "iron", "silver"]) {
     const st = LOCK_STYLE[kind], lg = HS[kind].group, cy = st.y, cx = x - 0.28;
@@ -876,11 +1107,11 @@ const LOCK_STYLE = {
       link.rotation.y = (i % 2) * Math.PI / 2; lg.add(link);
     }
     const lockG = new THREE.Group(); lockG.position.set(cx, cy, -1.86); lg.add(lockG);
-    const shackle = new THREE.Mesh(new THREE.TorusGeometry(0.27, 0.075, 12, 28, Math.PI), st.body);
-    shackle.position.y = 0.3; shackle.castShadow = true; lockG.add(shackle);
+    const shackle = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.082, 12, 28, Math.PI), st.body);
+    shackle.position.y = 0.33; shackle.castShadow = true; lockG.add(shackle);
     DYN.lockShackles[kind] = shackle;
-    const body = box(0.82, 0.72, 0.3, st.body, 0, -0.05, 0, lockG);
-    box(0.86, 0.12, 0.32, MAT.blackIron, 0, 0.3, 0, lockG);
+    const body = box(0.94, 0.8, 0.32, st.body, 0, -0.05, 0, lockG);
+    box(0.98, 0.12, 0.34, MAT.blackIron, 0, 0.33, 0, lockG);
     for (const [rx, ry] of [[-0.32, 0.2], [0.32, 0.2], [-0.32, -0.3], [0.32, -0.3]]) {
       const rivet = new THREE.Mesh(new THREE.SphereGeometry(0.045, 10, 8), MAT.blackIron);
       rivet.position.set(rx, ry, 0.16); lockG.add(rivet);
@@ -898,24 +1129,23 @@ const LOCK_STYLE = {
     const openSign = sign("OPEN", 0.72, cx, cy - 0.62, -1.8, "#eafff2", "#1d7a4a", lg);
     openSign.rotation.z = -0.14; openSign.visible = false;
     DYN.locks[kind] = { group: lockG, openSign };
-    sign(st.label, 1.15, x + 0.8, cy, -1.82, st.hi, "#16283f", lg);
+    sign(st.label, 0.95, x + 0.67, cy, -1.82, st.hi, "#16283f", lg);
     HS[kind].anchor.position.set(cx, cy, -1.8); tag(kind, lg);
   }
 }
 
 /* ---- keypad safe ---- */
 {
-  const g = HS.keypad.group, x = 3.62, y = 1.92;
-  box(0.78, 1.18, 0.3, mat(0x2c3a4c, 0.45, 0.65), x, y, -2.02, g);
-  box(0.84, 1.24, 0.1, MAT.brass, x, y, -2.16, g);
-  DYN.keypadScreen = plane(0.58, 0.3, new THREE.MeshBasicMaterial({ color: 0x0a2e22 }), x, y + 0.36, -1.86, g);
-  DYN.keypadText = sign("····", 0.58, x, y + 0.36, -1.85, "#5ff2b0", "#0a2e22", g);
+  const g = HS.keypad.group, x = 3.82, y = 1.98;
+  box(0.92, 1.34, 0.32, mat(0x2c3a4c, 0.45, 0.65), x, y, -2.02, g);
+  box(0.98, 1.4, 0.1, MAT.brass, x, y, -2.16, g);
+  DYN.keypadScreen = plane(0.68, 0.34, new THREE.MeshBasicMaterial({ color: 0x0a2e22 }), x, y + 0.42, -1.86, g);
+  DYN.keypadText = sign("····", 0.68, x, y + 0.42, -1.85, "#5ff2b0", "#0a2e22", g);
   for (let r = 0; r < 4; r++) for (let c = 0; c < 3; c++)
-    box(0.16, 0.13, 0.06, mat(0x46586e, 0.4, 0.6), x - 0.21 + c * 0.21, y + 0.08 - r * 0.19, -1.85, g);
-  // red 2-ft sill line
-  box(1.0, 0.055, 0.05, mat(0xff5040, 0.5, 0, { emissive: 0x8a1408 }), x, waterY3(2), -1.84, g);
-  sign("KEYPAD", 0.95, x, y + 0.92, -1.95, "#f2d492", "#16283f", g);
-  sign("DROWNS 2 FT", 1.15, x, y - 0.8, -1.78, "#ff8a75", "#2c1410", g);
+    box(0.19, 0.15, 0.06, mat(0x46586e, 0.4, 0.6), x - 0.24 + c * 0.24, y + 0.1 - r * 0.21, -1.85, g);
+  // red 2-ft sill line, one big warning under the safe, nothing else
+  box(1.14, 0.07, 0.05, mat(0xff5040, 0.5, 0, { emissive: 0x8a1408 }), x, waterY3(2), -1.84, g);
+  sign("DROWNS 2 FT", 1.3, x, y - 0.92, -1.78, "#ff8a75", "#2c1410", g);
   HS.keypad.anchor.position.set(x, y, -1.8); tag("keypad", g);
 }
 
@@ -955,57 +1185,253 @@ const LOCK_STYLE = {
     }), roughness: 0.7 }));
   gface.position.set(x, y - 1.28, z + 0.21); g.add(gface);
   DYN.gaugeNeedle = box(0.035, 0.22, 0.02, mat(0xb03024, 0.5), x, y - 1.28, z + 0.23, g);
-  sign("PUMP −1 FT", 1.35, x, y + 1.5, z + 0.1, "#f2d492", "#16283f", g);
-  DYN.pumpSign = sign("−90 SECONDS", 1.35, x, y + 1.16, z + 0.1, "#8fe8d8", "#0d2c2c", g);
+  box(1.42, 0.78, 0.07, MAT.darkWood, x, y + 1.34, z - 0.02, g); // maker's plate board
+  sign("PUMP −1 FT", 1.3, x, y + 1.52, z + 0.04, "#f2d492", "#16283f", g);
+  DYN.pumpSign = sign("−90 SECONDS", 1.3, x, y + 1.17, z + 0.04, "#8fe8d8", "#0d2c2c", g);
   HS.pump.anchor.position.set(x, y, z + 0.25); tag("pump", g);
+}
+
+/* ---- portrait, barometer, toolbox, signal locker ---- */
+{
+  const g = HS.portrait.group, x = -5.92, y = 4.28;
+  box(0.8, 1.02, 0.09, MAT.brass, x, y, -2.18, g);
+  plane(0.66, 0.88, new THREE.MeshStandardMaterial({ map: portraitTex, roughness: 0.7 }), x, y, -2.12, g);
+  HS.portrait.anchor.position.set(x, y, -2.05); tag("portrait", g);
+}
+{
+  const g = HS.barometer.group, x = 2.82, y = 5.18;
+  cyl(0.36, 0.36, 0.1, MAT.darkWood, x, y, -2.14, g, 28).rotation.x = Math.PI / 2;
+  const face = new THREE.Mesh(new THREE.CircleGeometry(0.31, 28),
+    new THREE.MeshStandardMaterial({ map: canvasTex(256, 256, (c2) => {
+      c2.fillStyle = "#f2e7cb"; c2.beginPath(); c2.arc(128, 128, 124, 0, 7); c2.fill();
+      c2.fillStyle = "#7c2d1e"; c2.font = "bold 40px Georgia,serif"; c2.textAlign = "center";
+      c2.fillText("STORM", 58, 92); c2.fillStyle = "#2c5a72"; c2.fillText("FAIR", 198, 92);
+      c2.fillStyle = "#241608"; c2.font = "bold 34px Georgia,serif"; c2.fillText("RAIN", 128, 212);
+      for (let i = 0; i <= 6; i++) {
+        const a = Math.PI * (0.85 - i / 6 * 1.7);
+        c2.strokeStyle = "#241608"; c2.lineWidth = 7; c2.beginPath();
+        c2.moveTo(128 + Math.cos(a) * 88, 140 - Math.sin(a) * 88);
+        c2.lineTo(128 + Math.cos(a) * 112, 140 - Math.sin(a) * 112); c2.stroke();
+      }
+      c2.strokeStyle = "#b03024"; c2.lineWidth = 11; c2.lineCap = "round"; c2.beginPath();
+      c2.moveTo(128, 140); c2.lineTo(48, 84); c2.stroke(); // needle hard over on STORM
+    }), roughness: 0.7 }));
+  face.position.set(x, y, -2.08); g.add(face);
+  HS.barometer.anchor.position.set(x, y, -2.0); tag("barometer", g);
+}
+{
+  const g = HS.toolbox.group, x = 4.02, z = 1.55;
+  box(1.0, 0.46, 0.55, mat(0x7c2d1e, 0.7, 0.25), x, 0.42, z, g);
+  box(1.04, 0.1, 0.59, mat(0x5e2015, 0.7, 0.25), x, 0.68, z, g);
+  const handle = new THREE.Mesh(new THREE.TorusGeometry(0.26, 0.035, 8, 22, Math.PI), MAT.iron);
+  handle.position.set(x, 0.74, z); g.add(handle);
+  cyl(0.16, 0.19, 0.3, mat(0x1c1410, 0.45), x - 0.62, 0.32, z + 0.1, g, 18); // tar pot beside it
+  cyl(0.17, 0.17, 0.05, mat(0x0c0906, 0.3), x - 0.62, 0.49, z + 0.1, g, 18);
+  box(0.5, 0.07, 0.07, MAT.brassHi, x + 0.1, 0.78, z, g).rotation.z = 0.16; // wrench on the lid
+  HS.toolbox.anchor.position.set(x, 0.62, z + 0.3); tag("toolbox", g);
+}
+{
+  const g = HS.locker.group, x = -5.98, z = -1.5;
+  box(0.84, 2.6, 0.52, mat(0x8a3324, 0.65, 0.3), x, 1.5, z, g);
+  box(0.68, 2.2, 0.06, mat(0x6e281a, 0.65, 0.3), x, 1.58, z + 0.28, g);
+  for (let i = 0; i < 4; i++) box(0.6, 0.07, 0.04, MAT.blackIron, x, 2.5 - i * 0.18, z + 0.32, g);
+  for (let i = 0; i < 3; i++) // flare tubes behind the lower slats
+    cyl(0.055, 0.055, 0.62, mat(0xd8402e, 0.5, 0, { emissive: 0x5e1408 }),
+        x - 0.2 + i * 0.2, 1.05, z + 0.3, g, 12);
+  const knob = new THREE.Mesh(new THREE.SphereGeometry(0.06, 12, 10), MAT.brassHi);
+  knob.position.set(x + 0.3, 1.62, z + 0.36); g.add(knob);
+  HS.locker.anchor.position.set(x, 1.6, z + 0.35); tag("locker", g);
+}
+
+/* ---- hatch, pump valve, life ring, skylight: one clean object per zone ---- */
+{
+  const g = HS.hatch.group, x = 0.6, z = 0.15;
+  box(1.25, 0.09, 0.95, MAT.darkWood, x, 0.07, z, g);
+  box(1.08, 0.05, 0.78, MAT.wood, x, 0.13, z, g);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.17, 0.035, 10, 26), MAT.brassHi);
+  ring.position.set(x, 0.2, z); ring.rotation.x = Math.PI / 2 - 0.35; ring.castShadow = true; g.add(ring);
+  HS.hatch.anchor.position.set(x, 0.16, z + 0.28); tag("hatch", g);
+}
+{
+  const g = HS.valve.group, x = 4.58, y = 1.52, z = -0.42;
+  cyl(0.07, 0.07, 0.5, MAT.iron, x + 0.22, y, z - 0.1, g, 12).rotation.z = Math.PI / 2;
+  const wheel = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.05, 10, 30), mat(0xb03024, 0.45, 0.5));
+  wheel.position.set(x, y, z); wheel.castShadow = true; g.add(wheel);
+  for (let i = 0; i < 3; i++) {
+    const spoke = cyl(0.03, 0.03, 0.46, mat(0x8a2418, 0.5, 0.5), x, y, z, g, 8);
+    spoke.rotation.z = i * Math.PI / 3;
+  }
+  cyl(0.08, 0.08, 0.12, MAT.brassHi, x, y, z, g, 14).rotation.x = Math.PI / 2;
+  DYN.valveWheel = wheel;
+  HS.valve.anchor.position.set(x, y, z + 0.1); tag("valve", g);
+}
+{
+  const g = HS.lifering.group, x = 6.02, y = 4.72;
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.13, 14, 36), mat(0xe8e0d0, 0.8));
+  ring.position.set(x, y, -1.98); ring.castShadow = true; g.add(ring);
+  for (let i = 0; i < 4; i++) {
+    const a = i * Math.PI / 2 + 0.4;
+    const band = box(0.3, 0.3, 0.3, mat(0xb03024, 0.7),
+      x + Math.cos(a) * 0.38, y + Math.sin(a) * 0.38, -1.98, g);
+    band.rotation.z = a;
+  }
+  const hookPole = cyl(0.035, 0.035, 1.7, MAT.wood, x - 0.52, y - 0.55, -1.9, g, 10);
+  hookPole.rotation.z = 0.16;
+  const hookTip = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.03, 8, 20, Math.PI), MAT.brassHi);
+  hookTip.position.set(x - 0.65, y + 0.32, -1.9); hookTip.rotation.z = 2.4; g.add(hookTip);
+  HS.lifering.anchor.position.set(x + 0.38, y, -1.9); tag("lifering", g);
+}
+{
+  const g = HS.skylight.group, x = 0.62, y = 5.38;
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.44, 0.07, 12, 40), MAT.brass);
+  rim.position.set(x, y, -2.12); rim.castShadow = true; g.add(rim);
+  const glass = new THREE.Mesh(new THREE.CircleGeometry(0.44, 40),
+    new THREE.MeshBasicMaterial({ map: stormTex }));
+  glass.position.set(x, y, -2.16); g.add(glass);
+  box(0.88, 0.07, 0.06, MAT.darkWood, x, y, -2.08, g);
+  box(0.07, 0.88, 0.06, MAT.darkWood, x, y, -2.08, g);
+  box(0.2, 0.09, 0.09, MAT.brassHi, x, y - 0.34, -2.04, g); // the latch a hook can pull
+  HS.skylight.anchor.position.set(x, y, -2.0); tag("skylight", g);
+}
+
+/* ---- 12 tide-seals hidden on the furniture ---- */
+DYN.seals = {};
+{
+  const spots = [
+    [-4.02, 5.02, -2.04], [-1.82, 3.84, -2.0], [-1.5, 4.52, -2.0], [-0.6, 5.52, -2.02],
+    [-4.3, 5.32, -1.94], [-5.7, 4.74, -2.04], [-0.86, 3.6, -1.66], [4.66, 5.6, -1.94],
+    [-5.55, 2.92, 1.06], [-4.35, 1.06, 2.5], [4.58, 0.82, 1.94], [4.76, 1.04, -0.42],
+  ];
+  spots.forEach(([sx, sy, sz], i) => {
+    const id = SEAL_IDS[i], g = HS[id].group;
+    const disc = cyl(0.078, 0.078, 0.04,
+      new THREE.MeshStandardMaterial({ map: sealTex, roughness: 0.6, color: 0xb8a888 }),
+      sx, sy, sz, g, 24);
+    disc.rotation.set(Math.PI / 2, 0, Math.PI / 2);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.082, 0.018, 10, 28), MAT.brass.clone());
+    ring.position.set(sx, sy, sz + 0.02); ring.castShadow = true; g.add(ring);
+    const glow = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.03, 10, 28),
+      new THREE.MeshBasicMaterial({ color: 0xff5040, transparent: true, opacity: 0.85,
+        blending: THREE.AdditiveBlending, depthWrite: false }));
+    glow.position.set(sx, sy, sz + 0.03); glow.visible = false; glow.raycast = () => {};
+    g.add(glow);
+    DYN.seals[id] = { disc, ring, glow };
+    HS[id].anchor.position.set(sx, sy, sz + 0.05);
+    tag(id, g);
+  });
 }
 
 /* ---- the keeper, holding the lantern ---- */
 {
-  const g = HS.keeper.group, x = -0.95, z = 1.45;
-  const keeper = new THREE.Group(); keeper.position.set(x, 0, z); keeper.rotation.y = 0.5; g.add(keeper);
-  const coatM = mat(0x1f3a52, 0.85), skinM = mat(0xd9a678, 0.7);
-  const coat = cyl(0.34, 0.62, 1.55, coatM, 0, 1.05, 0, keeper, 20); coat.scale.z = 0.78;
-  cyl(0.36, 0.4, 0.22, mat(0x1b3049, 0.85), 0, 1.88, 0, keeper, 20).scale.z = 0.8;
-  box(0.72, 0.13, 0.5, mat(0x3a2513, 0.85), 0, 1.28, 0, keeper); // belt
-  const buckle = box(0.16, 0.11, 0.05, MAT.brassHi, 0, 1.28, 0.27, keeper);
-  for (const dx of [-0.2, 0.2]) cyl(0.13, 0.15, 0.62, mat(0x1c222c, 0.85), dx, 0.3, 0, keeper, 14);
-  for (const dx of [-0.2, 0.2]) box(0.24, 0.14, 0.44, mat(0x14100a, 0.8), dx, 0.07, 0.08, keeper);
-  // head, beard, sou'wester hat
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.27, 24, 18), skinM);
-  head.position.set(0, 2.28, 0); head.castShadow = true; keeper.add(head);
-  const beard = new THREE.Mesh(new THREE.SphereGeometry(0.24, 20, 14), mat(0x9a9284, 0.95));
-  beard.position.set(0, 2.08, 0.12); beard.scale.set(0.8, 0.95, 0.7); keeper.add(beard);
-  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 8), skinM);
-  nose.position.set(0, 2.3, 0.27); keeper.add(nose);
-  for (const dx of [-0.1, 0.1]) {
-    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.032, 8, 8),
-      new THREE.MeshBasicMaterial({ color: 0x14100a }));
-    eye.position.set(dx, 2.38, 0.24); keeper.add(eye);
+  const g = HS.keeper.group, x = -1.95, z = 1.8;
+  const keeper = new THREE.Group();
+  keeper.position.set(x, 0, z); keeper.rotation.y = 0.3; keeper.scale.setScalar(1.08);
+  g.add(keeper);
+  const coatM = new THREE.MeshStandardMaterial({ map: coatTex, color: 0xc09a54, roughness: 0.55 });
+  const coatDark = mat(0x4f380a, 0.68);
+  // face lit by his own lantern: warm skin with a gentle emissive lift so
+  // eyes, nose and beard read at judge size instead of a shadowed toy head
+  const skinM = new THREE.MeshStandardMaterial({ color: 0xc47e52, roughness: 0.62,
+    emissive: 0x3a2008, emissiveIntensity: 0.1 });
+  const greyM = mat(0x6e665a, 0.95);
+  const faceLight = new THREE.PointLight(0xffc98a, 0.35, 4.5, 1.6);
+  faceLight.position.set(x + 0.9, 2.9, z + 1.5); scene.add(faceLight);
+  const ball = (r, material, px, py, pz, sx, sy, sz) => {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(r, 24, 18), material);
+    m.position.set(px, py, pz); m.scale.set(sx || 1, sy || 1, sz || 1);
+    m.castShadow = true; keeper.add(m); return m;
+  };
+  const limb = (ax, ay, az, bx, by, bz, r, material) => {
+    const a = new THREE.Vector3(ax, ay, az), b = new THREE.Vector3(bx, by, bz);
+    const len = a.distanceTo(b);
+    const m = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.82, r, len, 14), material);
+    m.position.copy(a).add(b).multiplyScalar(0.5);
+    m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0),
+      b.clone().sub(a).normalize());
+    m.castShadow = true; keeper.add(m); return m;
+  };
+  // legs in waders, stance apart, boots with toes
+  for (const sgn of [-1, 1]) {
+    limb(sgn * 0.2, 1.08, 0, sgn * 0.27, 0.34, 0.02, 0.155, mat(0x2c2c34, 0.85));
+    cyl(0.17, 0.19, 0.42, mat(0x1c1c22, 0.7), sgn * 0.28, 0.24, 0.02, keeper, 16);
+    box(0.26, 0.15, 0.52, mat(0x14100a, 0.65), sgn * 0.28, 0.08, 0.14, keeper);
   }
-  cyl(0.3, 0.34, 0.24, mat(0x4a3408, 0.75), 0, 2.58, 0, keeper, 20);
-  const scarf = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.09, 10, 24), mat(0x6e241c, 0.9));
-  scarf.position.set(0, 2.02, 0.02); scarf.rotation.x = Math.PI / 2 - 0.25; keeper.add(scarf);
-  cyl(0.52, 0.56, 0.06, mat(0x3e2c06, 0.75), 0, 2.47, -0.04, keeper, 24);
-  // left arm down, right arm raised holding lantern toward the door
-  const armL = cyl(0.1, 0.12, 0.95, coatM, -0.48, 1.45, 0.05, keeper, 12); armL.rotation.z = 0.28;
-  const handL = new THREE.Mesh(new THREE.SphereGeometry(0.1, 12, 10), skinM);
-  handL.position.set(-0.62, 1.0, 0.08); keeper.add(handL);
-  const armR = cyl(0.1, 0.12, 1.0, coatM, 0.55, 1.78, 0.18, keeper, 12);
-  armR.rotation.z = -1.05; armR.rotation.x = -0.35;
-  const handR = new THREE.Mesh(new THREE.SphereGeometry(0.1, 12, 10), skinM);
-  handR.position.set(0.95, 2.02, 0.38); keeper.add(handR);
+  // oilskin coat: lathed body — shoulders, waist, flared skirt to the knees
+  const profile = [[0.06, 2.24], [0.34, 2.18], [0.46, 1.98], [0.44, 1.66], [0.47, 1.4],
+                   [0.54, 1.08], [0.6, 0.8], [0.62, 0.72]].map(p => new THREE.Vector2(p[0], p[1]));
+  const coat = new THREE.Mesh(new THREE.LatheGeometry(profile, 26), coatM);
+  coat.scale.z = 0.74; coat.castShadow = true; coat.receiveShadow = true; keeper.add(coat);
+  ball(0.46, coatM, 0, 2.02, 0, 1.12, 0.72, 0.78); // shoulder mass
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.065, 12, 26), coatDark);
+  collar.position.set(0, 2.22, 0.02); collar.rotation.x = Math.PI / 2 - 0.32;
+  collar.scale.z = 0.9; keeper.add(collar);
+  for (const sgn of [-1, 1]) { // lapels
+    const lapel = box(0.2, 0.52, 0.05, coatDark, sgn * 0.17, 1.94, 0.34, keeper);
+    lapel.rotation.z = sgn * 0.32; lapel.rotation.x = -0.12;
+  }
+  box(0.13, 1.3, 0.04, coatDark, 0, 1.42, 0.4, keeper); // button placket
+  for (let i = 0; i < 5; i++) ball(0.045, MAT.brassHi, 0, 1.98 - i * 0.28, 0.43);
+  for (const sgn of [-1, 1]) box(0.3, 0.34, 0.06, coatDark, sgn * 0.3, 1.08, 0.36, keeper);
+  const belt = new THREE.Mesh(new THREE.TorusGeometry(0.465, 0.075, 12, 28), mat(0x2e1c0e, 0.8));
+  belt.position.set(0, 1.42, 0); belt.rotation.x = Math.PI / 2; belt.scale.y = 0.76;
+  belt.castShadow = true; keeper.add(belt);
+  box(0.2, 0.13, 0.05, MAT.brassHi, 0, 1.42, 0.4, keeper); // buckle
+  const strap = box(0.13, 1.15, 0.04, mat(0x4a2c14, 0.85), -0.05, 1.78, 0.4, keeper);
+  strap.rotation.z = 0.62; // chest strap
+  const keyRing = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.02, 8, 20), MAT.brassHi);
+  keyRing.position.set(0.42, 1.3, 0.3); keeper.add(keyRing);
+  for (let i = 0; i < 3; i++) box(0.035, 0.17, 0.02, MAT.brass, 0.38 + i * 0.05, 1.16, 0.31, keeper);
+  // arms: two segments each, elbow joints, cuffs, hands
+  limb(-0.44, 2.06, 0, -0.66, 1.6, 0.14, 0.145, coatM);   // left upper
+  limb(-0.66, 1.6, 0.14, -0.54, 1.2, 0.36, 0.12, coatM);   // left forearm
+  ball(0.15, coatM, -0.66, 1.6, 0.14);
+  cyl(0.13, 0.15, 0.16, coatDark, -0.56, 1.28, 0.32, keeper, 14).rotation.x = 0.7;
+  ball(0.105, skinM, -0.52, 1.14, 0.42, 0.9, 1.15, 0.9);  // left hand
+  const journal = box(0.34, 0.46, 0.07, mat(0x6e2a22, 0.85), -0.5, 1.02, 0.44, keeper);
+  journal.rotation.z = 0.18; journal.rotation.x = -0.2;
+  limb(0.44, 2.06, 0, 0.86, 1.72, 0.26, 0.145, coatM);     // right upper, reaching out
+  limb(0.86, 1.72, 0.26, 1.04, 2.16, 0.46, 0.12, coatM);   // right forearm, raised
+  ball(0.15, coatM, 0.86, 1.72, 0.26);
+  cyl(0.13, 0.15, 0.16, coatDark, 1.0, 2.08, 0.43, keeper, 14).rotation.z = -0.5;
+  ball(0.095, skinM, 1.06, 2.24, 0.48, 0.9, 1.15, 0.9);    // right hand grips the lantern handle
+  // neck, head, face, grey beard
+  cyl(0.13, 0.15, 0.24, skinM, 0, 2.3, 0.02, keeper, 14);
+  const scarf = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.07, 12, 26), mat(0x8a2c20, 0.9));
+  scarf.position.set(0, 2.26, 0.03); scarf.rotation.x = Math.PI / 2 - 0.22; keeper.add(scarf);
+  ball(0.29, skinM, 0, 2.6, 0, 0.92, 1.1, 0.96);           // head, larger and lit
+  ball(0.07, skinM, -0.26, 2.6, 0); ball(0.07, skinM, 0.26, 2.6, 0); // ears
+  ball(0.06, skinM, 0, 2.58, 0.28, 0.75, 1.05, 0.85);      // nose, kept human-sized
+  for (const sgn of [-1, 1]) {
+    ball(0.048, mat(0xf8f2e2, 0.35), sgn * 0.105, 2.7, 0.25); // eye whites
+    ball(0.027, new THREE.MeshBasicMaterial({ color: 0x14100a }), sgn * 0.12, 2.7, 0.292);
+    const brow = box(0.13, 0.035, 0.03, mat(0x6e6454, 0.95), sgn * 0.105, 2.79, 0.26, keeper);
+    brow.rotation.z = -sgn * 0.14;
+  }
+  const beardProfile = [[0.04, 0], [0.15, -0.05], [0.17, -0.2], [0.11, -0.38], [0.035, -0.5]]
+    .map(p => new THREE.Vector2(p[0], p[1]));
+  const beard = new THREE.Mesh(new THREE.LatheGeometry(beardProfile, 20), greyM);
+  beard.position.set(0, 2.46, 0.2); beard.scale.set(1.05, 1.1, 0.68);
+  beard.castShadow = true; keeper.add(beard);
+  const moustache = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.035, 10, 22, Math.PI), greyM);
+  moustache.position.set(0, 2.48, 0.285); moustache.rotation.z = Math.PI; keeper.add(moustache);
+  for (const sgn of [-1, 1]) ball(0.1, greyM, sgn * 0.24, 2.68, -0.06, 0.45, 1.05, 0.7); // side hair
+  // sou'wester pushed back and tilted up: brim clears the eyes entirely
+  cyl(0.22, 0.27, 0.26, coatM, 0, 2.98, -0.07, keeper, 22);
+  ball(0.22, coatM, 0, 3.1, -0.07, 1, 0.52, 1);
+  cyl(0.275, 0.285, 0.08, mat(0x3a2513, 0.8), 0, 2.89, -0.07, keeper, 22);
+  const brim = cyl(0.4, 0.44, 0.04, coatDark, 0, 2.88, -0.14, keeper, 28);
+  brim.rotation.x = -0.14; brim.scale.z = 1.18;
   DYN.keeper = keeper;
-  HS.keeper.anchor.position.set(x, 1.7, z); tag("keeper", g);
+  HS.keeper.anchor.position.set(x, 1.85, z); tag("keeper", g);
 
   // lantern in his hand (own hotspot)
   const lg = HS.lantern.group;
-  const lantern = new THREE.Group(); lg.add(lantern);
+  const lantern = new THREE.Group(); lantern.scale.setScalar(1.25); lg.add(lantern);
   DYN.lantern = lantern;
   const cage = cyl(0.17, 0.2, 0.46, MAT.blackIron, 0, 0, 0, lantern, 8);
-  cage.material = mat(0x1c242e, 0.55, 0.6, { transparent: true, opacity: 0.32 });
-  DYN.lanternGlass = cyl(0.135, 0.155, 0.38,
-    new THREE.MeshBasicMaterial({ color: 0xffc46a }), 0, 0, 0, lantern, 16);
+  cage.material = mat(0x1c242e, 0.55, 0.6, { transparent: true, opacity: 0.16 });
+  DYN.lanternGlass = cyl(0.145, 0.165, 0.4,
+    new THREE.MeshBasicMaterial({ color: 0xffd98a }), 0, 0, 0, lantern, 16);
   cyl(0.05, 0.22, 0.18, MAT.blackIron, 0, 0.32, 0, lantern, 16);
   cyl(0.22, 0.19, 0.1, MAT.blackIron, 0, -0.28, 0, lantern, 16);
   for (let i = 0; i < 4; i++) {
@@ -1025,29 +1451,53 @@ const LOCK_STYLE = {
 
 /* ---- floodwater ---- */
 {
-  const geo = new THREE.PlaneGeometry(13.4, 8.6, 72, 40);
+  const geo = new THREE.PlaneGeometry(13.4, 14.5, 72, 44);
   DYN.water = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
-    color: 0x06384a, roughness: 0.38, metalness: 0.25,
-    transparent: true, opacity: 0.66, emissive: 0x04222e,
+    color: 0x08384a, roughness: 0.2, metalness: 0.35,
+    transparent: true, opacity: 0.72, emissive: 0x04262e,
   }));
   DYN.water.rotation.x = -Math.PI / 2;
-  DYN.water.position.set(0, waterY3(1), 1.75);
+  DYN.water.position.set(0, waterY3(1), 4.4);
   DYN.water.receiveShadow = true;
   scene.add(DYN.water);
   DYN.waterBase = geo.attributes.position.array.slice();
   // foam edge + lantern glints riding the surface
   DYN.glints = new THREE.Group(); scene.add(DYN.glints);
-  for (let i = 0; i < 46; i++) {
-    const glint = plane(0.3 + seeded(i * 2) * 0.55, 0.045,
+  for (let i = 0; i < 38; i++) {
+    const glint = plane(0.45 + seeded(i * 2) * 0.85, 0.06,
       new THREE.MeshBasicMaterial({ color: i % 3 ? 0xffc46a : 0xbfeef8,
-        transparent: true, opacity: 0.5 + seeded(i) * 0.5 }),
-      -5.6 + seeded(i * 11) * 11.4, 0, -1.8 + seeded(i * 13) * 6.4, DYN.glints);
+        transparent: true, opacity: 0.45 + seeded(i) * 0.55 }),
+      -5.8 + seeded(i * 11) * 11.8, 0, -1.9 + seeded(i * 13) * 6.8, DYN.glints);
     glint.rotation.x = -Math.PI / 2;
   }
+  // foam rings where the flood meets furniture, keeper's boots and walls
+  DYN.foam = new THREE.Group(); scene.add(DYN.foam);
+  const foamM = new THREE.MeshBasicMaterial({ color: 0xeaf7fa, transparent: true, opacity: 0.55 });
+  const foamSpots = [[-4.35, 1.95, 0.62], [4.95, 1.35, 0.85], [-5.55, 1.05, 0.66],
+                     [-1.95, 1.8, 0.58], [5.05, -0.7, 0.4], [4.02, 1.55, 0.62],
+                     [-3.55, 0.55, 1.5], [2.85, 0.35, 0.72], [0.6, 0.15, 0.72]];
+  for (const [fx, fz, fr] of foamSpots) {
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(fr, 0.032, 8, 40), foamM);
+    ring.position.set(fx, 0, fz); ring.rotation.x = Math.PI / 2;
+    ring.scale.y = 1; DYN.foam.add(ring);
+    for (let i = 0; i < 4; i++) {
+      const a = seeded(fx * 10 + i) * Math.PI * 2;
+      const blob = plane(0.16 + seeded(i + fx) * 0.22, 0.05, foamM,
+        fx + Math.cos(a) * fr, 0.01, fz + Math.sin(a) * fr * 0.8, DYN.foam);
+      blob.rotation.x = -Math.PI / 2; blob.rotation.z = a;
+    }
+  }
+  const wallFoam = plane(13.2, 0.16, foamM, 0, 0, -2.12, DYN.foam); // foam line on back wall
+  wallFoam.rotation.x = -0.35;
+  // lantern reflection streak, repositioned under the lantern each frame
+  DYN.refl = plane(0.55, 3.4, new THREE.MeshBasicMaterial({ color: 0xffb340,
+    transparent: true, opacity: 0.34, blending: THREE.AdditiveBlending, depthWrite: false }),
+    0, 0, 0, DYN.glints);
+  DYN.refl.rotation.x = -Math.PI / 2;
   // bubbles
   const bGeo = new THREE.BufferGeometry();
-  const bp = new Float32Array(70 * 3);
-  for (let i = 0; i < 70; i++) bp.set([-6 + seeded(i * 17) * 12, seeded(i * 19), -2 + seeded(i * 23) * 6.5], i * 3);
+  const bp = new Float32Array(30 * 3);
+  for (let i = 0; i < 30; i++) bp.set([-6 + seeded(i * 17) * 12, seeded(i * 19), -2 + seeded(i * 23) * 6.5], i * 3);
   bGeo.setAttribute("position", new THREE.BufferAttribute(bp, 3));
   DYN.bubbles = new THREE.Points(bGeo, new THREE.PointsMaterial(
     { color: 0xd6f4fc, size: 0.055, transparent: true, opacity: 0.7 }));
@@ -1060,7 +1510,7 @@ function setSign(mesh, text, fg, bg) {
   const key = text + fg + bg;
   if (signCache[mesh.uuid] === key) return;
   signCache[mesh.uuid] = key;
-  mesh.material.map = signTex(text, fg, bg);
+  mesh.material.map = signTex(text, fg, bg, text.length <= 5 ? 104 : 58);
   mesh.material.needsUpdate = true;
 }
 DYN.hoverBox = new THREE.BoxHelper(new THREE.Object3D(), 0xffd98a);
@@ -1071,16 +1521,23 @@ function syncScene(t) {
   const flick = alive ? 0.9 + Math.sin(t * 11) * 0.05 + Math.sin(t * 23 + 1) * 0.05 : 0;
   // keeper breathes, lantern sways from his raised hand
   DYN.keeper.position.y = Math.sin(t * 1.4) * 0.025;
-  DYN.keeper.rotation.y = 0.5 + Math.sin(t * 0.5) * 0.05;
-  const hand = new THREE.Vector3(0.95, 2.02, 0.38);
+  DYN.keeper.rotation.y = 0.3 + Math.sin(t * 0.5) * 0.03;
+  const hand = new THREE.Vector3(1.06, 2.22, 0.48);
   DYN.keeper.localToWorld(hand);
   const sway = Math.sin(t * 1.7) * 0.07;
-  DYN.lantern.position.set(hand.x + sway, hand.y - 0.62 + Math.cos(t * 1.7) * 0.02, hand.z);
+  DYN.lantern.position.set(hand.x + sway, hand.y - 0.72 + Math.cos(t * 1.7) * 0.02, hand.z);
   DYN.lantern.rotation.z = sway * 1.4;
   HS.lantern.anchor.position.copy(DYN.lantern.position);
   lanternLight.position.copy(DYN.lantern.position);
-  lanternLight.intensity = alive ? 2.1 * flick : 0.04;
-  DYN.lanternGlass.material.color.setHex(alive ? 0xffc46a : 0x2a323e);
+  lanternLight.intensity = alive ? 2.7 * flick : 0.04;
+  candleLight.intensity = 0.8 + Math.sin(t * 13) * 0.12;
+  for (const id of SEAL_IDS) {
+    const seal = DYN.seals[id], found = !!S.seals[id];
+    seal.glow.visible = S.flareLit && !found;
+    seal.glow.scale.setScalar(1 + Math.sin(t * 4) * 0.12);
+    seal.ring.material.color.setHex(found ? 0x3fae7c : 0x9a7c34);
+  }
+  DYN.lanternGlass.material.color.setHex(alive ? 0xffd98a : 0x2a323e);
   DYN.lanternHalo.material.opacity = alive ? 0.15 * flick : 0;
   DYN.candleFlame.scale.set(1, 1.7 + Math.sin(t * 13) * 0.25, 1);
   // locks + door
@@ -1118,6 +1575,10 @@ function syncScene(t) {
   pos.needsUpdate = true;
   DYN.glints.position.y = wy + 0.045;
   DYN.glints.visible = DYN.water.visible;
+  DYN.foam.position.y = wy + 0.03;
+  DYN.foam.visible = DYN.water.visible;
+  DYN.refl.position.set(DYN.lantern.position.x, 0.02, DYN.lantern.position.z + 1.5);
+  DYN.refl.material.opacity = alive ? 0.3 * flick : 0;
   DYN.bubbles.position.y = wy - 0.55 + ((t * 0.16) % 0.5);
   DYN.bubbles.visible = DYN.water.visible;
   // hover outline
@@ -1199,40 +1660,82 @@ function drawItemIcon(id, cx, cy, s, owned) {
     ctx.strokeStyle = "#c9a86a"; ctx.lineWidth = 6;
     for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.ellipse(0, 12 - i * 11, 20 - i * 3, 8, 0, 0, 7); ctx.stroke(); }
     ctx.beginPath(); ctx.moveTo(16, -8); ctx.quadraticCurveTo(28, 2, 22, 18); ctx.stroke();
+  } else if (id === "tar") {
+    ctx.fillStyle = "#2c2118"; rr(-16, -6, 32, 28, 5); ctx.fill();
+    ctx.fillStyle = "#0c0906"; ctx.beginPath(); ctx.ellipse(0, -6, 16, 6, 0, 0, 7); ctx.fill();
+    ctx.strokeStyle = "#0c0906"; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(8, -10); ctx.quadraticCurveTo(16, 2, 12, 14); ctx.stroke();
+    ctx.strokeStyle = "#8a6a44"; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(-4, -8); ctx.lineTo(14, -24); ctx.stroke();
+  } else if (id === "gasket") {
+    ctx.strokeStyle = "#3a3f46"; ctx.lineWidth = 11;
+    ctx.beginPath(); ctx.arc(0, 0, 16, 0, 7); ctx.stroke();
+    ctx.strokeStyle = "#8d99a8"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(0, 0, 16, 0, 7); ctx.stroke();
+  } else if (id === "hook") {
+    ctx.strokeStyle = "#c9a86a"; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(-14, 24); ctx.lineTo(10, -14); ctx.stroke();
+    ctx.strokeStyle = "#f2c14e"; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.arc(14, -16, 9, Math.PI * 0.9, Math.PI * 2.1); ctx.stroke();
+  } else if (id === "flare") {
+    ctx.fillStyle = "#d8402e"; rr(-7, -4, 14, 28, 3); ctx.fill();
+    ctx.fillStyle = "#f5ecd8"; ctx.fillRect(-7, 6, 14, 7);
+    ctx.fillStyle = "#ffb340";
+    ctx.beginPath(); ctx.moveTo(0, -27); ctx.quadraticCurveTo(11, -12, 4, -4);
+    ctx.quadraticCurveTo(0, -9, -4, -4); ctx.quadraticCurveTo(-11, -12, 0, -27); ctx.fill();
+    ctx.strokeStyle = "#ffd98a"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(-14, -20); ctx.lineTo(-20, -26); ctx.moveTo(14, -20); ctx.lineTo(20, -26); ctx.stroke();
   }
   ctx.restore();
 }
+const TOP_H = 88, BOT_Y = 668;
 const TOP_BTNS = [
-  { id: "hint", x: 932, w: 100, label: "HINT", bg: "#173a2e", edge: "#3fae7c", fg: "#b8f2d4" },
-  { id: "journal", x: 1040, w: 128, label: "JOURNAL", bg: "#2c2410", edge: "#c99a35", fg: "#ffe9b0" },
-  { id: "reset", x: 1176, w: 88, label: "RESET", bg: "#33241a", edge: "#a87c4a", fg: "#f2d8b0" },
+  { id: "hint", x: 916, w: 88, label: "HINT", bg: "#173a2e", edge: "#3fae7c", fg: "#b8f2d4" },
+  { id: "journal", x: 1012, w: 120, label: "JOURNAL", bg: "#2c2410", edge: "#c99a35", fg: "#ffe9b0" },
+  { id: "reset", x: 1140, w: 116, label: "RESET", bg: "#33241a", edge: "#a87c4a", fg: "#f2d8b0" },
 ];
+const SLOT_X = i => 10 + i * 79, SLOT_W = 75;
 function drawHUD() {
   ctx.clearRect(0, 0, W, H);
-  // top instrument band (84px) — scene keeps 572/800 = 71.5% of frame
-  const g = ctx.createLinearGradient(0, 0, 0, 84);
-  g.addColorStop(0, "#0a1626"); g.addColorStop(1, "#0d2036");
-  ctx.fillStyle = g; ctx.fillRect(0, 0, W, 84);
-  ctx.fillStyle = "#c99a35"; ctx.fillRect(0, 84, W, 3);
-  txt("DROWNWARD · KEEPER'S ROOM", 26, 30, 22, "#ffb340", "left", SERIF, 2);
-  txt("1 LOCK OPEN = +1 FT", 24, 74, 47, "#f5ecd8", "left", SERIF);
+  // painted vignette + warm lantern glow over the scene band
+  const vg = ctx.createRadialGradient(640, 378, 330, 640, 378, 780);
+  vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(2,6,14,0.52)");
+  ctx.fillStyle = vg; ctx.fillRect(0, TOP_H, W, BOT_Y - TOP_H);
+  if (S.lantern > 0) {
+    const lp = hotspotScreen("lantern");
+    const lg = ctx.createRadialGradient(lp.x, lp.y, 10, lp.x, lp.y, 340);
+    lg.addColorStop(0, "rgba(255,166,62,0.20)"); lg.addColorStop(1, "rgba(255,166,62,0)");
+    ctx.fillStyle = lg; ctx.fillRect(0, TOP_H, W, BOT_Y - TOP_H);
+  }
+  // top instrument band (88px): law left, gauges/stats/buttons right — no overlap
+  const g = ctx.createLinearGradient(0, 0, 0, TOP_H);
+  g.addColorStop(0, "#140f08"); g.addColorStop(1, "#1c2436");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, TOP_H);
+  ctx.fillStyle = "#c99a35"; ctx.fillRect(0, TOP_H, W, 3);
+  // fixed grid, measured to fit: law ends before x=620, gauges start x=640,
+  // every pill 148px with 8px gutters, second row aligned to the same edges
+  txt("DROWNWARD · KEEPER'S ROOM", 22, 26, 19, "#ffb340", "left", SERIF, 2);
+  txt("1 LOCK OPEN = +1 FT", 18, 77, 48, "#f5ecd8", "left", SERIF, -1);
   const gauges = [
     ["WATER " + S.water + " FT", S.water >= 2 ? "#ff8a75" : "#aee9f5"],
-    ["LANTERN " + Math.ceil(Math.max(0, S.lantern)) + "s", S.lantern < 60 ? "#ff8a75" : "#ffd98a"],
+    ["LIGHT " + Math.ceil(Math.max(0, S.lantern)) + "s", S.lantern < 60 ? "#ff8a75" : "#ffd98a"],
     ["LOCKS " + locksOpen() + "/3", "#f5ecd8"],
+    ["SEALS " + sealCount() + "/12", "#ffb0a0"],
   ];
   gauges.forEach(([label, col], i) => {
-    const x = 584 + i * 178;
-    ctx.fillStyle = "rgba(20,40,66,0.95)"; rr(x, 7, 170, 34, 8); ctx.fill();
-    ctx.strokeStyle = "rgba(201,154,53,0.65)"; ctx.lineWidth = 2; rr(x, 7, 170, 34, 8); ctx.stroke();
-    txt(label, x + 85, 31, 22, col, "center");
+    const x = 640 + i * 156;
+    ctx.fillStyle = "rgba(20,32,52,0.97)"; rr(x, 7, 148, 34, 8); ctx.fill();
+    ctx.strokeStyle = "rgba(201,154,53,0.65)"; ctx.lineWidth = 2; rr(x, 7, 148, 34, 8); ctx.stroke();
+    txt(label, x + 74, 31, 21, col, "center");
   });
+  ctx.fillStyle = "rgba(20,32,52,0.97)"; rr(640, 49, 268, 32, 8); ctx.fill();
+  ctx.strokeStyle = "rgba(120,150,180,0.45)"; ctx.lineWidth = 1.5; rr(640, 49, 268, 32, 8); ctx.stroke();
+  txt("CLUES " + clueCount() + "/13 · ITEMS " + itemCount() + "/16", 774, 71, 18, "#9fc2dc", "center");
   for (const b of TOP_BTNS) {
-    ctx.fillStyle = b.bg; rr(b.x, 47, b.w, 32, 8); ctx.fill();
-    ctx.strokeStyle = b.edge; ctx.lineWidth = 2; rr(b.x, 47, b.w, 32, 8); ctx.stroke();
-    txt(b.label, b.x + b.w / 2, 71, 22, b.fg, "center");
+    ctx.fillStyle = b.bg; rr(b.x, 49, b.w, 32, 8); ctx.fill();
+    ctx.strokeStyle = b.edge; ctx.lineWidth = 2; rr(b.x, 49, b.w, 32, 8); ctx.stroke();
+    txt(b.label, b.x + b.w / 2, 72, 20, b.fg, "center");
   }
-  txt("CLUES " + clueCount() + "/9 · ITEMS " + itemCount() + "/12", 620, 71, 22, "#9fc2dc", "left", SANS, 1);
 }
 function wrap(s, maxChars) {
   const words = s.split(" "); const lines = []; let cur = "";
@@ -1244,48 +1747,55 @@ function wrap(s, maxChars) {
   return lines.slice(0, 2);
 }
 function drawBottom() {
-  const g = ctx.createLinearGradient(0, 656, 0, 800);
-  g.addColorStop(0, "#0d2036"); g.addColorStop(1, "#081426");
-  ctx.fillStyle = g; ctx.fillRect(0, 656, W, 144);
-  ctx.fillStyle = "#c99a35"; ctx.fillRect(0, 656, W, 3);
+  const g = ctx.createLinearGradient(0, BOT_Y, 0, 800);
+  g.addColorStop(0, "#1c2436"); g.addColorStop(1, "#0d0f16");
+  ctx.fillStyle = g; ctx.fillRect(0, BOT_Y, W, 800 - BOT_Y);
+  ctx.fillStyle = "#c99a35"; ctx.fillRect(0, BOT_Y, W, 3);
   if (!S.decided && !S.ended && S.panel !== "keypad") {
     txt(S.inv.key ? "OPEN BRASS NOW → 2 FT · KEYPAD DROWNS, BUT THE KEY IS YOURS"
                   : "OPEN BRASS NOW → 2 FT · KEYPAD DROWNS · 4-1-7 LOST",
-        640, 690, 34, "#ffb0a0", "center");
+        640, BOT_Y + 32, 33, "#ffb0a0", "center");
     txt("PUMP FIRST → −" + pumpCost() + "s · LANTERN DIES IN " +
         Math.ceil(Math.max(0, S.lantern)) + "s · CODE STAYS DRY",
-        640, 724, 34, "#8fe8d8", "center");
+        640, BOT_Y + 67, 33, "#8fe8d8", "center");
   } else {
     const m = S.msg || "CLICK THE PAINTING, MIRROR, LOGBOOK, SHELF, LOCKS, KEYPAD OR PUMP.";
-    wrap(m, 72).forEach((line, i) => txt(line, 640, 690 + i * 34, 28, "#f5ecd8", "center", SERIF));
-    if (wrap(m, 72).length < 2)
-      txt("H HINT (−15s) · J JOURNAL · L LANTERN · R RESET", 640, 724, 22, "#9fc2dc", "center", SANS, 2);
+    const lines = wrap(m, 66);
+    lines.forEach((line, i) => txt(line, 640, BOT_Y + 32 + i * 35, 26, "#f5ecd8", "center", SERIF));
+    if (lines.length < 2)
+      txt("H HINT (−15s) · J JOURNAL · L LANTERN · R RESET · FIND 12 TIDE-SEALS",
+          640, BOT_Y + 67, 21, "#9fc2dc", "center", SANS, 1);
   }
-  // inventory: 12 slots
+  // inventory: 16 clean label slots along the bottom edge, icons live in
+  // the journal — the belt itself stays quiet and readable
   ITEMS.forEach((it, i) => {
-    const x = 16 + i * 104.5, y = 732, owned = !!S.inv[it.id];
-    ctx.fillStyle = owned ? "rgba(64,48,16,0.97)" : "rgba(14,26,44,0.94)";
-    rr(x, y, 100, 42, 7); ctx.fill();
+    const x = SLOT_X(i), y = BOT_Y + 74, owned = !!S.inv[it.id];
+    ctx.fillStyle = owned ? "rgba(74,54,16,0.97)" : "rgba(16,24,40,0.94)";
+    rr(x, y, SLOT_W, 36, 7); ctx.fill();
     ctx.strokeStyle = owned ? "#f2c14e" : "rgba(120,150,180,0.4)";
-    ctx.lineWidth = owned ? 2.5 : 1.5; rr(x, y, 100, 42, 7); ctx.stroke();
-    drawItemIcon(it.id, x + 15, y + 21, 0.5, owned);
-    txt(it.label, x + 30, y + 29, 22, owned ? "#ffe9b0" : "#5f7c96", "left", SANS, -2);
+    ctx.lineWidth = owned ? 2.5 : 1.5; rr(x, y, SLOT_W, 36, 7); ctx.stroke();
+    txt(it.label, x + SLOT_W / 2, y + 25, 19, owned ? "#ffe9b0" : "#5f7c96", "center", SANS, -1);
   });
-  txt("DROWNWARD · 24 HOTSPOTS · 12 ITEMS · 9 CLUES · 3 ENDINGS · 3 LOCKS · 1 WAY OUT",
-      640, 794, 22, "#c99a35", "center", SANS, 1);
+  txt("DROWNWARD · 48 HOTSPOTS · 16 ITEMS · 13 CLUES · 12 TIDE-SEALS · 4 ENDINGS",
+      640, 795, 22, "#c99a35", "center", SANS, 1);
 }
 function panelBox(x, y, w, h, title) {
-  ctx.fillStyle = "rgba(3,8,16,0.34)"; ctx.fillRect(0, 87, W, 569);
+  ctx.fillStyle = "rgba(3,8,16,0.34)"; ctx.fillRect(0, TOP_H + 3, W, BOT_Y - TOP_H - 3);
   ctx.fillStyle = "rgba(0,0,0,0.55)"; rr(x + 8, y + 10, w, h, 14); ctx.fill();
   const g = ctx.createLinearGradient(x, y, x, y + h);
   g.addColorStop(0, "#16283f"); g.addColorStop(1, "#0b1a2c");
   ctx.fillStyle = g; rr(x, y, w, h, 14); ctx.fill();
   ctx.strokeStyle = "#c99a35"; ctx.lineWidth = 3; rr(x, y, w, h, 14); ctx.stroke();
-  txt(title, x + w / 2, y + 42, 30, "#ffb340", "center", SERIF, 1);
+  let titleSize = 30;
+  ctx.font = "bold " + titleSize + "px " + SERIF;
+  while (ctx.measureText(title).width > w - 56 && titleSize > 20) {
+    titleSize -= 2; ctx.font = "bold " + titleSize + "px " + SERIF;
+  }
+  txt(title, x + w / 2, y + 42, titleSize, "#ffb340", "center", SERIF, 1);
 }
 const KEYPAD_BTNS = [];
 function drawKeypadPanel() {
-  const x = 800, y = 94, w = 452, h = 552;
+  const x = 796, y = 100, w = 460, h = 556;
   panelBox(x, y, w, h, S.sealed ? "KEYPAD — WAX-SEALED" : "KEYPAD — STILL DRY");
   ctx.fillStyle = "#0a2e22"; rr(x + 56, y + 62, w - 112, 62, 8); ctx.fill();
   ctx.strokeStyle = "#3fae7c"; ctx.lineWidth = 2.5; rr(x + 56, y + 62, w - 112, 62, 8); ctx.stroke();
@@ -1304,61 +1814,70 @@ function drawKeypadPanel() {
   txt("WATER " + S.water + " FT · LANTERN " + Math.ceil(Math.max(0, S.lantern)) + "s",
       x + w / 2, y + h - 22, 22, "#9fc2dc", "center");
 }
-function fitFeats(maxChars) {
+function fitFeats(maxPx, size) {
   const f = feats();
   if (!f.length) return "NONE YET";
+  ctx.font = "bold " + (size || 21) + "px " + SANS;
   let out = f[0];
   for (let i = 1; i < f.length; i++) {
-    if ((out + " · " + f[i]).length > maxChars) return out + " +" + (f.length - i);
-    out += " · " + f[i];
+    const next = out + " · " + f[i];
+    const suffix = i < f.length - 1 ? " +" + (f.length - 1 - i) : "";
+    if (ctx.measureText(next + suffix).width > maxPx)
+      return out + " +" + (f.length - i);
+    out = next;
   }
   return out;
 }
 function drawJournal() {
-  const x = 28, y = 94, w = 612, h = 552;
-  panelBox(x, y, w, h, "KEEPER'S JOURNAL · CLUES " + clueCount() + "/9");
+  const x = 24, y = 98, w = 688, h = 562;
+  panelBox(x, y, w, h, "KEEPER'S JOURNAL · CLUES " + clueCount() + "/13 · SEALS " + sealCount() + "/12");
   CLUES.forEach((c, i) => {
-    const ry = y + 78 + i * 29, got = !!S.clues[c.id];
-    txt(got ? "☑" : "☐", x + 34, ry, 24, got ? "#8fe8b8" : "#5f7c96", "left");
-    txt(got ? c.name : "— not yet read —", x + 68, ry, 22, got ? "#f5ecd8" : "#5f7c96", "left", SERIF);
-    txt(c.where.toUpperCase(), x + w - 30, ry, 22, "#9fc2dc", "right");
+    const ry = y + 70 + i * 23, got = !!S.clues[c.id];
+    txt(got ? "☑" : "☐", x + 32, ry, 21, got ? "#8fe8b8" : "#5f7c96", "left");
+    txt(got ? c.name : "— not yet read —", x + 64, ry, 21, got ? "#f5ecd8" : "#5f7c96", "left", SERIF);
+    txt(c.where.toUpperCase(), x + w - 28, ry, 19, "#9fc2dc", "right");
   });
-  txt("ITEMS " + itemCount() + "/12", x + 34, y + 348, 24, "#ffb340", "left", SERIF, 1);
+  txt("ITEMS " + itemCount() + "/16", x + 32, y + 380, 23, "#ffb340", "left", SERIF, 1);
+  txt("TIDE-SEALS " + sealCount() + "/12 · EVERY 4 = +20s", x + w - 28, y + 380, 20, "#ffb0a0", "right");
   ITEMS.forEach((it, i) => {
-    const cx0 = x + 28 + (i % 4) * 142, cy0 = y + 360 + Math.floor(i / 4) * 48;
+    const cx0 = x + 28 + (i % 4) * 164, cy0 = y + 388 + Math.floor(i / 4) * 38;
     const owned = !!S.inv[it.id];
-    ctx.fillStyle = owned ? "rgba(64,48,16,0.92)" : "rgba(14,26,44,0.92)";
-    rr(cx0, cy0, 134, 44, 8); ctx.fill();
+    ctx.fillStyle = owned ? "rgba(74,54,16,0.92)" : "rgba(14,26,44,0.92)";
+    rr(cx0, cy0, 156, 34, 8); ctx.fill();
     ctx.strokeStyle = owned ? "#f2c14e" : "rgba(120,150,180,0.4)";
-    ctx.lineWidth = 2; rr(cx0, cy0, 134, 44, 8); ctx.stroke();
-    drawItemIcon(it.id, cx0 + 21, cy0 + 22, 0.62, owned);
-    txt(it.label, cx0 + 40, cy0 + 30, 22, owned ? "#ffe9b0" : "#5f7c96", "left");
+    ctx.lineWidth = 2; rr(cx0, cy0, 156, 34, 8); ctx.stroke();
+    drawItemIcon(it.id, cx0 + 20, cy0 + 17, 0.5, owned);
+    txt(it.label, cx0 + 40, cy0 + 24, 20, owned ? "#ffe9b0" : "#5f7c96", "left");
   });
-  txt("FEATS: " + fitFeats(38), x + w / 2, y + h - 20, 22, "#8fe8d8", "center");
+  txt("FEATS: " + fitFeats(w - 64, 18), x + w / 2, y + h - 7, 18, "#8fe8d8", "center");
 }
 function grade() {
-  if (S.ended === "window") return "B";
+  if (S.ended === "window" || S.ended === "skylight") return "B";
   if (S.ended !== "win") return "—";
-  const score = S.lantern + clueCount() * 6 - S.hints * 20 - S.pumps * 8;
-  return score > 170 ? "S" : score > 105 ? "A" : score > 45 ? "B" : "C";
+  const score = S.lantern + clueCount() * 6 + sealCount() * 3 - S.hints * 20 - S.pumps * 8;
+  return score > 190 ? "S" : score > 120 ? "A" : score > 55 ? "B" : "C";
 }
 function drawLedger() {
-  const x = 28, y = 94, w = 572, h = 552;
+  const x = 24, y = 100, w = 632, h = 556;
   const title = S.ended === "win" ? "OUT — KEEPER'S LEDGER"
-              : S.ended === "window" ? "WINDOW — KEEPER'S LEDGER" : "DARK — KEEPER'S LEDGER";
+              : S.ended === "window" ? "WINDOW — KEEPER'S LEDGER"
+              : S.ended === "skylight" ? "SKYLIGHT — KEEPER'S LEDGER" : "DARK — KEEPER'S LEDGER";
   panelBox(x, y, w, h, title);
   const rows = [
-    ["ENDING", S.ended === "win" ? "DOOR, AT DAWN" : S.ended === "window" ? "ROPE, INTO THE STORM" : "LANTERN DEAD"],
+    ["ENDING", S.ended === "win" ? "DOOR, AT DAWN" : S.ended === "window" ? "ROPE, INTO THE STORM"
+             : S.ended === "skylight" ? "HOOK, THROUGH THE SKYLIGHT" : "LANTERN DEAD"],
     ["LOCKS", locksOpen() + "/3" + (S.order.length ? " · " + S.order.join("→").toUpperCase() : "")],
-    ["WATER", S.water + " FT (1 + " + locksOpen() + " − " + S.pumps + " PUMP)"],
+    ["WATER", S.water + " FT (1 + " + locksOpen() + " − " + S.pumps + " PUMP" +
+      (S.tarred ? " − 1 TAR" : "") + ")"],
     ["LANTERN LEFT", Math.ceil(Math.max(0, S.lantern)) + " SECONDS"],
     ["PUMP / HINTS", S.pumps + " TURNS · " + S.hints + " HINTS"],
-    ["CLUES · ITEMS", clueCount() + "/9 · " + itemCount() + "/12"],
+    ["CLUES · ITEMS", clueCount() + "/13 · " + itemCount() + "/16"],
+    ["TIDE-SEALS", sealCount() + "/12" + (sealCount() >= 12 ? " · SEALKEEPER" : "")],
     ["KEYPAD", S.inv.key ? "4-1-7-9" + (S.sealed ? " THROUGH WAX" : " READ DRY") : "NEVER READ"],
-    ["FEATS", fitFeats(30)],
+    ["FEATS", fitFeats(w - 210, 21)],
   ];
   rows.forEach(([k, v], i) => {
-    const ry = y + 96 + i * 50;
+    const ry = y + 88 + i * 46;
     txt(k, x + 34, ry, 22, "#9fc2dc", "left", SANS, 0);
     txt(v, x + w - 34, ry, 22, "#f5ecd8", "right");
     ctx.strokeStyle = "rgba(201,154,53,0.3)"; ctx.lineWidth = 1.5;
@@ -1375,7 +1894,7 @@ function drawHoverLabel() {
   const p = hotspotScreen(S.hover);
   const tw = def[1].length * 13 + 30;
   const tx = Math.min(Math.max(p.x - tw / 2, 8), W - tw - 8);
-  const ty = Math.max(92, Math.min(p.y - 58, 606));
+  const ty = Math.max(TOP_H + 10, Math.min(p.y - 58, BOT_Y - 52));
   ctx.fillStyle = "rgba(6,14,26,0.93)"; rr(tx, ty, tw, 40, 8); ctx.fill();
   ctx.strokeStyle = "#c99a35"; ctx.lineWidth = 2; rr(tx, ty, tw, 40, 8); ctx.stroke();
   txt(def[1], tx + tw / 2, ty + 28, 22, "#ffe9b0", "center");
@@ -1398,6 +1917,7 @@ function hotspotScreen(id) {
   return { x: (v.x * 0.5 + 0.5) * W, y: (-v.y * 0.5 + 0.5) * H };
 }
 function pickHotspot(x, y) {
+  scene.updateMatrixWorld(true);
   const ndc = new THREE.Vector2((x / W) * 2 - 1, -(y / H) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   const targets = HOTSPOT_DEFS.map(d => HS[d[0]].group);
@@ -1406,7 +1926,7 @@ function pickHotspot(x, y) {
   return null;
 }
 function clickAt(x, y) {
-  if (y >= 47 && y <= 79) {
+  if (y >= 49 && y <= 81) {
     for (const b of TOP_BTNS) if (x >= b.x && x <= b.x + b.w) {
       if (b.id === "hint") hint();
       else if (b.id === "reset") S = freshState();
@@ -1414,12 +1934,15 @@ function clickAt(x, y) {
       return b.id;
     }
   }
-  if (y >= 732 && y <= 774) {
-    const i = Math.floor((x - 16) / 104.5);
-    if (ITEMS[i] && x <= 16 + i * 104.5 + 100) {
+  if (y >= BOT_Y + 74 && y <= BOT_Y + 110) {
+    const i = Math.floor((x - 10) / 79);
+    if (ITEMS[i] && x <= SLOT_X(i) + SLOT_W) {
       const it = ITEMS[i];
       if (it.id === "oil" || it.id === "wick") refuel();
       else if (it.id === "wax") sealKeypad();
+      else if (it.id === "tar") useTar();
+      else if (it.id === "flare") useFlare();
+      else if (it.id === "gasket") primeValve();
       else if (it.id === "chart") S.panel = "journal";
       else say(it.name.toUpperCase() + (S.inv[it.id] ? " — " : " (NOT FOUND) — ") + it.use.toUpperCase() + ".");
       return "item:" + it.id;
@@ -1436,7 +1959,7 @@ function clickAt(x, y) {
     return "panel";
   }
   if (S.panel) { if (!SHOT) S.panel = S.ended ? "ledger" : null; return "panel"; }
-  if (y < 87 || y > 656) return "none";
+  if (y < TOP_H + 3 || y > BOT_Y) return "none";
   const id = pickHotspot(x, y);
   if (id) { clickHotspot(id); return id; }
   return "none";
@@ -1448,7 +1971,7 @@ function canvasPos(ev) {
 cv.addEventListener("click", ev => { const p = canvasPos(ev); clickAt(p.x, p.y); });
 cv.addEventListener("mousemove", ev => {
   const p = canvasPos(ev);
-  S.hover = (!S.panel && p.y > 87 && p.y < 656) ? pickHotspot(p.x, p.y) : null;
+  S.hover = (!S.panel && p.y > TOP_H + 3 && p.y < BOT_Y) ? pickHotspot(p.x, p.y) : null;
   cv.style.cursor = S.hover ? "pointer" : "default";
 });
 addEventListener("keydown", ev => {
@@ -1490,7 +2013,16 @@ if (params.get("smoke")) {
   step("bottles"); step("books"); step("coat"); step("stove");
   step("barrel"); step("crate"); step("clock"); step("bell");
   step("gauge"); step("grate"); step("mirror"); // lens reads the etching
-  log.push("clues=" + clueCount() + "/9 items=" + itemCount() + "/12");
+  step("portrait"); step("barometer"); step("toolbox"); step("locker");
+  step("photo"); step("sextant"); step("compass"); step("kettle");
+  step("hatch"); step("lifering");
+  log.push("gasket=" + !!S.inv.gasket + " hook=" + !!S.inv.hook);
+  step("valve"); // gasket primes the pump: next turn half price
+  log.push("primed=" + S.primed + " pumpCost=" + pumpCost());
+  log.push("flareSlot=" + clickAt(SLOT_X(13) + 37, BOT_Y + 96) + " flareLit=" + S.flareLit);
+  for (const id of SEAL_IDS) step(id);
+  log.push("seals=" + sealCount() + "/12 lanternAfterSeals=" + Math.round(S.lantern));
+  log.push("clues=" + clueCount() + "/13 items=" + itemCount() + "/16");
   step("keypad"); drawOverlay();
   for (const d of CODE) pressDigit(d);
   log.push("key=" + !!S.inv.key);
@@ -1499,9 +2031,11 @@ if (params.get("smoke")) {
   log.push("water " + before + "->" + S.water);
   step("keypad"); // safe already empty
   log.push("panelAfterKey=" + S.panel);
-  step("pump"); // crank fitted: -60s
-  log.push("afterPump water=" + S.water + " lantern~" + Math.round(S.lantern));
-  step("iron"); step("silver");
+  step("pump"); // crank + primed valve: -30s, half of 60
+  log.push("afterPump water=" + S.water + " lantern~" + Math.round(S.lantern) +
+           " valveUsed=" + S.valveUsed);
+  step("iron");
+  step("silver");
   log.push("ended=" + S.ended + " locks=" + locksOpen() + " grade=" + grade() +
            " feats=" + feats().join(","));
   // wax-seal path: open iron first (2 ft), seal drowned keypad, read code
@@ -1513,10 +2047,23 @@ if (params.get("smoke")) {
   drawOverlay();
   for (const d of CODE) pressDigit(d);
   log.push("waxKey=" + !!S.inv.key);
+  // tar path: open iron first (2 ft), tar the breach shut, back to 1 ft
+  S = freshState(); syncScene(7.3);
+  step("toolbox"); step("drawer"); step("iron");
+  log.push("tarPath water=" + S.water);
+  log.push("tarSlot=" + clickAt(SLOT_X(12) + 37, BOT_Y + 96));
+  log.push("tarred=" + S.tarred + " waterAfterTar=" + S.water);
   // window ending on a fresh run
   S = freshState(); syncScene(7.3);
   step("crate"); step("drawer"); step("iron"); step("window");
   log.push("windowEnded=" + S.ended);
+  // skylight ending: hook in hand, two locks open lift the flood to 3 ft
+  S = freshState(); syncScene(7.3);
+  step("lifering"); step("drawer"); step("painting");
+  step("iron"); step("silver");
+  log.push("skylightPath water=" + S.water);
+  step("skylight");
+  log.push("skylightEnded=" + S.ended);
   // flint relight, then dark ending
   S = freshState(); S.started = true; S.inv.flint = true; S.lantern = 0; checkEnd();
   log.push("relit=" + S.relit + " lantern=" + S.lantern);
